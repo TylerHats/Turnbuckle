@@ -9,6 +9,15 @@ interface Props {
   tenantId: string;
 }
 
+const DEVICE_STATE_LABELS: Record<string, string> = {
+  active: 'Active',
+  floating_unassigned: 'Awaiting Sign-In',
+  paused_reauth: 'Sign-In Required',
+  pending_approval: 'Pending Approval',
+  paused_posture: 'Compliance Check Required',
+  revoked: 'Revoked'
+};
+
 export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
   const [tab, setTab] = useState<'devices' | 'users' | 'tokens' | 'session' | 'dns' | 'modules' | 'zt' | 'audit'>('devices');
   const [tenant, setTenant] = useState<TenantRecord | null>(null);
@@ -27,21 +36,21 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
   const [newUserPw, setNewUserPw] = useState('');
   const [newUserRole, setNewUserRole] = useState('role-user');
 
-  const [tokLabel, setTokLabel] = useState('New Deployment');
+  const [tokLabel, setTokLabel] = useState('');
   const [tokBoundUser, setTokBoundUser] = useState('');
   const [tokMaxUses, setTokMaxUses] = useState(1);
   const [tokAllowEscape, setTokAllowEscape] = useState(false);
   const [tokAllowExit, setTokAllowExit] = useState(false);
   const [createdTokenRes, setCreatedTokenRes] = useState<any | null>(null);
 
-  const [newRulePattern, setNewRulePattern] = useState('192.168.10.0/24');
-  const [newRuleName, setNewRuleName] = useState('Office LAN');
+  const [newRulePattern, setNewRulePattern] = useState('');
+  const [newRuleName, setNewRuleName] = useState('');
   const [newRuleType, setNewRuleType] = useState<'local_subnet_cidr' | 'adapter_name' | 'dns_suffix'>('local_subnet_cidr');
   const [newRuleAction, setNewRuleAction] = useState<'bypass_vpn_dns' | 'pause_tunnel' | 'split_tunnel_local'>('bypass_vpn_dns');
 
   const [fqdnName, setFqdnName] = useState('');
   const [fqdnPattern, setFqdnPattern] = useState('');
-  const [fqdnPorts, setFqdnPorts] = useState('443,5432');
+  const [fqdnPorts, setFqdnPorts] = useState('');
   const [fqdnEscapeId, setFqdnEscapeId] = useState('');
 
   async function loadTenantData() {
@@ -93,7 +102,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
     const res = await apiFetch(`/tenants/${tenantId}/enrollment-tokens`, {
       method: 'POST',
       body: JSON.stringify({
-        label: tokLabel,
+        label: tokLabel.trim() || 'Deployment',
         bound_user_id: tokBoundUser || null,
         max_uses: tokMaxUses,
         auto_approve: true,
@@ -197,7 +206,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
                     </td>
                     <td className="py-3 pr-3 font-mono">{device.overlay_ip}</td>
                     <td className="py-3 pr-3">
-                      <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-400">{device.state}</span>
+                      <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-400">{DEVICE_STATE_LABELS[device.state] || device.state}</span>
                     </td>
                     <td className="py-3 pr-3">
                       {device.owner_user_id ? (
@@ -210,7 +219,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
                             if (e.target.value) updateDevice(device.id, { owner_user_id: e.target.value, state: 'active' });
                           }}
                         >
-                          <option value="">Floating (Assign User...)</option>
+                          <option value="">Unassigned (Assign User...)</option>
                           {users.map((u) => <option key={u.user.id} value={u.user.id}>{u.user.email}</option>)}
                         </select>
                       )}
@@ -222,7 +231,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
                           checked={device.is_escape_endpoint}
                           onChange={(e) => {
                             const routes = e.target.checked
-                              ? (prompt('Advertised local CIDR routes (comma-separated):', device.advertised_routes.join(',') || '192.168.1.0/24') || '').split(',').map((s) => s.trim()).filter(Boolean)
+                              ? (prompt('Advertised local CIDR routes (comma-separated):', device.advertised_routes.join(',')) || '').split(',').map((s) => s.trim()).filter(Boolean)
                               : [];
                             updateDevice(device.id, { is_escape_endpoint: e.target.checked, advertised_routes: routes });
                           }}
@@ -299,7 +308,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
             <p className="text-xs opacity-70">Leave "Bind to Specific User" blank to create an unassigned installer package that requires user sign-in before granting network access.</p>
           </div>
           <form onSubmit={createToken} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <input className="tb-input" value={tokLabel} onChange={(e) => setTokLabel(e.target.value)} placeholder="Label (e.g. Lab Workstations)" />
+            <input className="tb-input" value={tokLabel} onChange={(e) => setTokLabel(e.target.value)} placeholder="Deployment label" />
             <select className="tb-input" value={tokBoundUser} onChange={(e) => setTokBoundUser(e.target.value)}>
               <option value="">Unassigned Device Slot (User Sign-In Required)</option>
               {users.map((u) => <option key={u.user.id} value={u.user.id}>Bind to {u.user.email}</option>)}
@@ -329,7 +338,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
             {tokens.map(({ token, prekeyed_base }) => (
               <div key={token.id} className="p-3 rounded-xl border border-slate-500/20 flex flex-wrap items-center justify-between gap-2 text-xs">
                 <div>
-                  <div className="font-medium">{token.label} · {token.bound_user_id ? 'User-Bound' : 'Floating Slot'}</div>
+                  <div className="font-medium">{token.label} · {token.bound_user_id ? 'User-Bound' : 'Unassigned Slot'}</div>
                   <div className="opacity-70">Uses: {token.use_count}/{token.max_uses || '∞'} {token.revoked_at ? '· REVOKED' : ''}</div>
                 </div>
                 <div className="flex gap-2">
@@ -435,7 +444,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
                 <option value="adapter_name">Adapter Name</option>
                 <option value="dns_suffix">Local DNS Suffix</option>
               </select>
-              <input className="tb-input" placeholder="192.168.10.0/24 or eth0" value={newRulePattern} onChange={(e) => setNewRulePattern(e.target.value)} />
+              <input className="tb-input" placeholder="Subnet CIDR, adapter name, or domain suffix" value={newRulePattern} onChange={(e) => setNewRulePattern(e.target.value)} />
               <select className="tb-input" value={newRuleAction} onChange={(e) => setNewRuleAction(e.target.value as any)}>
                 <option value="bypass_vpn_dns">Bypass VPN DNS</option>
                 <option value="pause_tunnel">Auto-Pause Tunnel</option>
@@ -443,15 +452,18 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
               </select>
               <button
                 onClick={() => {
+                  if (!newRuleName.trim() || !newRulePattern.trim()) return;
                   const rule = {
                     id: crypto.randomUUID(),
-                    name: newRuleName,
+                    name: newRuleName.trim(),
                     match_type: newRuleType,
-                    pattern: newRulePattern,
+                    pattern: newRulePattern.trim(),
                     action: newRuleAction,
                     enabled: true
                   };
                   setTenant({ ...tenant, dns_policy: { ...tenant.dns_policy, local_bypass_rules: [...tenant.dns_policy.local_bypass_rules, rule] } });
+                  setNewRuleName('');
+                  setNewRulePattern('');
                 }}
                 className="px-3 py-2 rounded-lg border border-sky-500/40 text-xs font-medium"
               >
@@ -510,8 +522,8 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
             <h3 className="font-semibold">Private App & Domain Resources</h3>
             <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
               <input className="tb-input" placeholder="App Name" value={fqdnName} onChange={(e) => setFqdnName(e.target.value)} />
-              <input className="tb-input" placeholder="app.corp.local" value={fqdnPattern} onChange={(e) => setFqdnPattern(e.target.value)} />
-              <input className="tb-input" placeholder="443,5432" value={fqdnPorts} onChange={(e) => setFqdnPorts(e.target.value)} />
+              <input className="tb-input" placeholder="Hostname or pattern (e.g. *.internal.domain)" value={fqdnPattern} onChange={(e) => setFqdnPattern(e.target.value)} />
+              <input className="tb-input" placeholder="Ports (e.g. 443, 5432)" value={fqdnPorts} onChange={(e) => setFqdnPorts(e.target.value)} />
               <select className="tb-input" value={fqdnEscapeId} onChange={(e) => setFqdnEscapeId(e.target.value)}>
                 <option value="">Select Escape Connector...</option>
                 {devices.filter((d) => d.device.is_escape_endpoint).map((d) => (
@@ -520,12 +532,13 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
               </select>
               <button
                 onClick={async () => {
+                  const portList = fqdnPorts.split(',').map((s) => s.trim()).filter(Boolean);
                   await apiFetch(`/tenants/${tenantId}/resources`, {
                     method: 'POST',
                     body: JSON.stringify({
                       name: fqdnName,
                       fqdn_pattern: fqdnPattern,
-                      ports: fqdnPorts.split(',').map((s) => s.trim()),
+                      ports: portList.length > 0 ? portList : ['*'],
                       escape_device_ids: fqdnEscapeId ? [fqdnEscapeId] : [],
                       allowed_groups: [],
                       enabled: true
@@ -533,6 +546,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
                   });
                   setFqdnName('');
                   setFqdnPattern('');
+                  setFqdnPorts('');
                   loadTenantData();
                 }}
                 className="px-3 py-2 rounded-lg tb-btn-primary text-xs font-medium"

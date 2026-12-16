@@ -143,7 +143,7 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
             {needTotp && (
               <div>
                 <label className="block text-xs font-medium mb-1">Verification Code (Authenticator or Recovery)</label>
-                <input className="tb-input" autoFocus value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="123456" />
+                <input className="tb-input" autoFocus value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="6-digit code" />
               </div>
             )}
             <button type="submit" className="w-full py-2.5 rounded-lg tb-btn-primary font-semibold text-sm flex items-center justify-center gap-2">

@@ -37,10 +37,10 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
   const [updateCheckRes, setUpdateCheckRes] = useState<any>(null);
   const [syncResults, setSyncResults] = useState<any[]>([]);
   const [scimTokens, setScimTokens] = useState<any[]>([]);
-  const [scimTokName, setScimTokName] = useState('IdP SCIM');
+  const [scimTokName, setScimTokName] = useState('');
   const [newScimToken, setNewScimToken] = useState<string | null>(null);
 
-  const [oidcName, setOidcName] = useState('Authentik SSO');
+  const [oidcName, setOidcName] = useState('');
   const [oidcIssuer, setOidcIssuer] = useState('');
   const [oidcClientId, setOidcClientId] = useState('');
   const [oidcSecret, setOidcSecret] = useState('');
@@ -173,7 +173,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                 await apiFetch('/admin/bridges', {
                   method: 'POST',
                   body: JSON.stringify({
-                    name: bridgeName || 'MSP Support Bridge',
+                    name: bridgeName || 'Cross-Tenant Bridge',
                     scope: 'tenant',
                     src_tenant_id: bridgeSrc,
                     dst_tenant_id: bridgeDst,
@@ -338,7 +338,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
           </div>
           <div className="flex gap-2">
             <button onClick={async () => { await apiFetch('/admin/smtp', { method: 'PUT', body: JSON.stringify(overview.smtp) }); setMsg('SMTP saved.'); }} className="px-4 py-2 rounded-lg tb-btn-primary text-sm">Save SMTP</button>
-            <input className="tb-input max-w-xs" placeholder="test@example.com" value={smtpTestRcpt} onChange={(e) => setSmtpTestRcpt(e.target.value)} />
+            <input className="tb-input max-w-xs" placeholder="recipient@yourdomain.com" value={smtpTestRcpt} onChange={(e) => setSmtpTestRcpt(e.target.value)} />
             <button onClick={async () => { await apiFetch('/admin/smtp/test', { method: 'POST', body: JSON.stringify({ recipient: smtpTestRcpt }) }); setMsg('Test email sent!'); }} className="px-4 py-2 rounded-lg border border-sky-500/40 text-sm">Test Email</button>
           </div>
         </div>
@@ -351,7 +351,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
             <input type="checkbox" checked={signing.enabled} onChange={(e) => setOverview({ ...overview, signing: { ...signing, enabled: e.target.checked } })} /> Enable Automatic PE Signing
           </label>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <input className="tb-input sm:col-span-2" value={signing.endpoint_url} onChange={(e) => setOverview({ ...overview, signing: { ...signing, endpoint_url: e.target.value } })} placeholder="http://10.10.10.20:5000" />
+            <input className="tb-input sm:col-span-2" value={signing.endpoint_url} onChange={(e) => setOverview({ ...overview, signing: { ...signing, endpoint_url: e.target.value } })} placeholder="https://signing.internal:5000" />
             <select className="tb-input" value={signing.auth_mode} onChange={(e) => setOverview({ ...overview, signing: { ...signing, auth_mode: e.target.value } })}>
               <option value="none">No Auth</option>
               <option value="bearer">Bearer Token</option>
@@ -422,7 +422,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
           </div>
           <div className="p-3 rounded-xl border border-slate-500/20 space-y-2 text-xs">
             <div className="font-semibold">Per-OS GitHub Release Auto-Sync vs Manual Sync</div>
-            <p className="opacity-75">macOS release builds can lag Windows/Linux runners. Enable automatic sync per OS or trigger manual sync; missing assets preserve the existing OS slot cleanly.</p>
+            <p className="opacity-75">Release packages may publish on different schedules per platform. Enable automatic sync per OS or sync manually; any platform whose release asset is not yet available keeps its current package.</p>
             <div className="flex flex-wrap gap-4 pt-1">
               <label className="flex items-center gap-1.5"><input type="checkbox" checked={!!updater.auto_sync_windows} onChange={(e) => setOverview({ ...overview, updater: { ...updater, auto_sync_windows: e.target.checked } })} /> Auto-sync Windows</label>
               <label className="flex items-center gap-1.5"><input type="checkbox" checked={!!updater.auto_sync_linux} onChange={(e) => setOverview({ ...overview, updater: { ...updater, auto_sync_linux: e.target.checked } })} /> Auto-sync Linux</label>
@@ -491,8 +491,8 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
             </button>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
-            <input className="tb-input" placeholder="Name" value={oidcName} onChange={(e) => setOidcName(e.target.value)} />
-            <input className="tb-input" placeholder="https://auth.example.com/application/o/turnbuckle/" value={oidcIssuer} onChange={(e) => setOidcIssuer(e.target.value)} />
+            <input className="tb-input" placeholder="Provider Name" value={oidcName} onChange={(e) => setOidcName(e.target.value)} />
+            <input className="tb-input" placeholder="https://sso.yourdomain.com/application/o/turnbuckle/" value={oidcIssuer} onChange={(e) => setOidcIssuer(e.target.value)} />
             <input className="tb-input" placeholder="Client ID" value={oidcClientId} onChange={(e) => setOidcClientId(e.target.value)} />
             <input className="tb-input" type="password" placeholder="Client Secret" value={oidcSecret} onChange={(e) => setOidcSecret(e.target.value)} />
           </div>
@@ -500,7 +500,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
             <input className="tb-input" placeholder="Scopes (openid profile email)" value={oidcScopes} onChange={(e) => setOidcScopes(e.target.value)} />
             <input className="tb-input" placeholder="Group Claim (groups)" value={oidcGroupClaim} onChange={(e) => setOidcGroupClaim(e.target.value)} />
             <input className="tb-input" placeholder="Global Admin Group (optional)" value={oidcAdminGroup} onChange={(e) => setOidcAdminGroup(e.target.value)} />
-            <input className="tb-input font-mono text-xs" placeholder='Tenant Group Map {"Beta Users":"beta"}' value={oidcTenantMapJson} onChange={(e) => setOidcTenantMapJson(e.target.value)} />
+            <input className="tb-input font-mono text-xs" placeholder='Tenant Group Map {"VPN-Users":"tenant-slug"}' value={oidcTenantMapJson} onChange={(e) => setOidcTenantMapJson(e.target.value)} />
           </div>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <label className="flex items-center gap-2 text-xs">
@@ -514,7 +514,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                 try {
                   parsedMap = oidcTenantMapJson.trim() ? JSON.parse(oidcTenantMapJson) : {};
                 } catch {
-                  setErr('Tenant Group Map must be valid JSON (e.g. {"Beta Users": "beta"}).');
+                  setErr('Tenant Group Map JSON (e.g. {"VPN-Users":"tenant-slug"})');
                   return;
                 }
                 await apiFetch('/admin/oidc', {
@@ -558,7 +558,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
           <div className="pt-4 border-t border-slate-500/20 space-y-3">
             <h4 className="font-semibold text-sm">SCIM 2.0 Provisioning & De-Provisioning (<code>/scim/v2</code>)</h4>
             <div className="flex flex-wrap gap-2 items-center">
-              <input className="tb-input max-w-xs" placeholder="Token Label" value={scimTokName} onChange={(e) => setScimTokName(e.target.value)} />
+              <input className="tb-input max-w-xs" placeholder="Token Label (e.g. Directory SCIM)" value={scimTokName} onChange={(e) => setScimTokName(e.target.value)} />
               <button
                 type="button"
                 onClick={async () => {

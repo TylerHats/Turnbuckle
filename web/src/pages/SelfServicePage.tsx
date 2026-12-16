@@ -22,7 +22,7 @@ const DEVICE_STATE_LABELS: Record<string, string> = {
 export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, onRefreshMe }) => {
   const [devices, setDevices] = useState<{ device: DeviceRecord; online: boolean }[]>([]);
   const [selectedTenant, setSelectedTenant] = useState(memberships[0]?.tenant_id || '');
-  const [wgName, setWgName] = useState('My Mobile Device');
+  const [wgName, setWgName] = useState('');
   const [wgFullTunnel, setWgFullTunnel] = useState(false);
   const [wgOutput, setWgOutput] = useState<{ config_text: string; qr_svg: string } | null>(null);
   const [staticConfigs, setStaticConfigs] = useState<any[]>([]);
@@ -33,7 +33,7 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
   const [jitDuration, setJitDuration] = useState(60);
   const [jitReason, setJitReason] = useState('');
 
-  const [passkeyLabel, setPasskeyLabel] = useState('YubiKey / Passkey');
+  const [passkeyLabel, setPasskeyLabel] = useState('');
   const [totpSetup, setTotpSetup] = useState<{ secret: string; qr_svg: string; recovery_codes: string[] } | null>(null);
   const [totpCode, setTotpCode] = useState('');
   const [sessions, setSessions] = useState<any[]>([]);
@@ -107,7 +107,8 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
   async function enrollPasskey() {
     setErr(null);
     try {
-      await runPasskeyRegister(passkeyLabel);
+      await runPasskeyRegister(passkeyLabel.trim() || 'Security Key');
+      setPasskeyLabel('');
       setMsg('Passkey / Hardware Key registered!');
       onRefreshMe();
     } catch (e: any) {
@@ -176,7 +177,7 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
             )}
           </div>
           <form onSubmit={generateWgConfig} className="space-y-3">
-            <input className="tb-input" value={wgName} onChange={(e) => setWgName(e.target.value)} placeholder="Profile name (e.g. iPhone 16)" />
+            <input className="tb-input" required value={wgName} onChange={(e) => setWgName(e.target.value)} placeholder="Device or profile name" />
             <label className="flex items-center gap-2 text-xs">
               <input type="checkbox" checked={wgFullTunnel} onChange={(e) => setWgFullTunnel(e.target.checked)} />
               Route all internet traffic through VPN (Full Tunnel)
@@ -214,7 +215,7 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
         <div className="tb-glass rounded-2xl p-6 space-y-4">
           <h2 className="text-lg font-semibold flex items-center gap-2"><Shield className="w-5 h-5 text-sky-400" /> Two-Factor Authentication</h2>
           <div className="flex gap-2">
-            <input className="tb-input" value={passkeyLabel} onChange={(e) => setPasskeyLabel(e.target.value)} placeholder="Key label" />
+            <input className="tb-input" value={passkeyLabel} onChange={(e) => setPasskeyLabel(e.target.value)} placeholder="Security key or device label" />
             <button onClick={enrollPasskey} className="px-4 py-2 rounded-lg tb-btn-primary text-sm font-medium whitespace-nowrap flex items-center gap-1.5">
               <Fingerprint className="w-4 h-4" /> Register Key
             </button>

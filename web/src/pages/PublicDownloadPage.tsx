@@ -297,7 +297,7 @@ export const PublicDownloadPage: React.FC<Props> = ({ prekeyedToken, onBackToLog
 
                 {activeGuide.os === 'macos' && (
                   <ol className="list-decimal list-inside space-y-1.5 text-xs opacity-90">
-                    <li>Double-click the downloaded <code>.pkg</code> installer and follow the macOS Setup Assistant steps.</li>
+                    <li>Open the downloaded installer package or launcher and follow the macOS prompts to complete installation.</li>
                     <li>Open <strong>{appName}</strong> from Applications or look for the ribbon icon in your top macOS menu bar.</li>
                     <li>Click <strong>Sign In / Re-Authenticate</strong> in the menu bar item to activate your VPN session.</li>
                   </ol>

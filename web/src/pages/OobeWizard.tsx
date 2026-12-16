@@ -38,18 +38,18 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
   const [extTurn, setExtTurn] = useState('');
   const [relayTest, setRelayTest] = useState<{ all_ok: boolean; checks: { name: string; ok: boolean; latency_ms: number; detail: string }[] } | null>(null);
 
-  const [adminEmail, setAdminEmail] = useState('admin@example.com');
+  const [adminEmail, setAdminEmail] = useState('');
   const [adminName, setAdminName] = useState('System Administrator');
   const [adminPassword, setAdminPassword] = useState('');
-  const [tenantName, setTenantName] = useState('Default Organization');
-  const [tenantSlug, setTenantSlug] = useState('default');
+  const [tenantName, setTenantName] = useState('');
+  const [tenantSlug, setTenantSlug] = useState('');
 
   const [smtpEnabled, setSmtpEnabled] = useState(false);
   const [smtpHost, setSmtpHost] = useState('');
   const [smtpPort, setSmtpPort] = useState(587);
   const [smtpUser, setSmtpUser] = useState('');
   const [smtpPass, setSmtpPass] = useState('');
-  const [smtpFrom, setSmtpFrom] = useState('noreply@turnbuckle.local');
+  const [smtpFrom, setSmtpFrom] = useState('');
   const [smtpTestRecipient, setSmtpTestRecipient] = useState('');
   const [smtpStatus, setSmtpStatus] = useState<string | null>(null);
 
@@ -242,7 +242,7 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
             <h2 className="text-lg font-semibold flex items-center gap-2"><Server className="w-5 h-5 text-sky-400" /> Reverse Proxy & Public Origin Self-Test</h2>
             <div>
               <label className="block text-sm font-medium mb-1">Public Site URL (used for Passkeys, OIDC SSO & Installers)</label>
-              <input className="tb-input" value={publicUrl} onChange={(e) => setPublicUrl(e.target.value)} placeholder="https://vpn.example.com" />
+              <input className="tb-input" value={publicUrl} onChange={(e) => setPublicUrl(e.target.value)} placeholder="https://vpn.yourdomain.com" />
             </div>
             <label className="flex items-center gap-2 text-sm">
               <input type="checkbox" checked={behindProxy} onChange={(e) => setBehindProxy(e.target.checked)} />
@@ -314,11 +314,11 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
               <div className="space-y-3">
                 <div>
                   <label className="block text-xs mb-1">External Coturn STUN URLs (comma-separated)</label>
-                  <input className="tb-input" value={extStun} onChange={(e) => setExtStun(e.target.value)} placeholder="stun:coturn.example.com:3478" />
+                  <input className="tb-input" value={extStun} onChange={(e) => setExtStun(e.target.value)} placeholder="stun:turn.yourdomain.com:3478" />
                 </div>
                 <div>
                   <label className="block text-xs mb-1">External Coturn TURN URLs (comma-separated)</label>
-                  <input className="tb-input" value={extTurn} onChange={(e) => setExtTurn(e.target.value)} placeholder="turn:coturn.example.com:3478, turns:coturn.example.com:5349" />
+                  <input className="tb-input" value={extTurn} onChange={(e) => setExtTurn(e.target.value)} placeholder="turn:turn.yourdomain.com:3478, turns:turn.yourdomain.com:5349" />
                 </div>
               </div>
             )}
@@ -355,7 +355,7 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs mb-1">Admin Email</label>
-                <input className="tb-input" value={adminEmail} onChange={(e) => setAdminEmail(e.target.value)} />
+                <input type="email" className="tb-input" value={adminEmail} onChange={(e) => setAdminEmail(e.target.value)} placeholder="admin@yourdomain.com" />
               </div>
               <div>
                 <label className="block text-xs mb-1">Display Name</label>
@@ -369,11 +369,11 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-500/20">
               <div>
                 <label className="block text-xs mb-1">Initial Tenant Name</label>
-                <input className="tb-input" value={tenantName} onChange={(e) => setTenantName(e.target.value)} />
+                <input className="tb-input" value={tenantName} onChange={(e) => setTenantName(e.target.value)} placeholder="Organization Name" />
               </div>
               <div>
                 <label className="block text-xs mb-1">Tenant Slug (Mesh DNS suffix)</label>
-                <input className="tb-input" value={tenantSlug} onChange={(e) => setTenantSlug(e.target.value)} />
+                <input className="tb-input" value={tenantSlug} onChange={(e) => setTenantSlug(e.target.value)} placeholder="organization-slug" />
               </div>
             </div>
           </div>
@@ -410,12 +410,12 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
                 </div>
                 <div>
                   <label className="block text-xs mb-1">From Email</label>
-                  <input className="tb-input" value={smtpFrom} onChange={(e) => setSmtpFrom(e.target.value)} />
+                  <input type="email" className="tb-input" value={smtpFrom} onChange={(e) => setSmtpFrom(e.target.value)} placeholder="noreply@yourdomain.com" />
                 </div>
                 <div className="flex gap-2 items-end">
                   <div className="flex-1">
                     <label className="block text-xs mb-1">Test Recipient</label>
-                    <input className="tb-input" value={smtpTestRecipient} onChange={(e) => setSmtpTestRecipient(e.target.value)} placeholder="you@example.com" />
+                    <input type="email" className="tb-input" value={smtpTestRecipient} onChange={(e) => setSmtpTestRecipient(e.target.value)} placeholder="admin@yourdomain.com" />
                   </div>
                   <button onClick={runSmtpTest} disabled={busy} className="px-3 py-2 rounded-lg border border-sky-500/40 text-sm">
                     Send Test
@@ -445,7 +445,7 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
           ) : (
             <button
               onClick={finishSetup}
-              disabled={busy || adminPassword.length < 8}
+              disabled={busy || !adminEmail.trim() || !tenantName.trim() || !tenantSlug.trim() || adminPassword.length < 8}
               className="px-6 py-2 rounded-lg tb-btn-primary text-sm font-semibold disabled:opacity-40"
             >
               {busy ? 'Finalizing...' : `Finish ${appName} Setup`}

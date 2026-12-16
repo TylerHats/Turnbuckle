@@ -62,10 +62,10 @@ fn load_tray_argb_icon(state_dir: &PathBuf, theme_mode: ThemeMode) -> (i32, i32,
 
 fn format_status_label(s: &AgentStatusSnapshot) -> String {
     match s.device_state {
-        DeviceState::FloatingUnassigned => "Status: Floating (Sign In Required)".to_string(),
+        DeviceState::FloatingUnassigned => "Status: Awaiting Sign-In".to_string(),
         DeviceState::PendingApproval => "Status: Pending Admin Approval".to_string(),
-        DeviceState::PausedReauth => "Status: Session Expired (Re-Auth Needed)".to_string(),
-        DeviceState::PausedPosture => "Status: Posture Quarantine".to_string(),
+        DeviceState::PausedReauth => "Status: Sign-In Required".to_string(),
+        DeviceState::PausedPosture => "Status: Compliance Check Required".to_string(),
         DeviceState::Revoked => "Status: Revoked".to_string(),
         DeviceState::Active if s.trusted_network_paused_reason.is_some() => {
             format!("Paused ({})", s.trusted_network_paused_reason.as_deref().unwrap_or("Trusted LAN"))
@@ -235,7 +235,7 @@ mod linux_tray {
                 }.into());
             } else {
                 items.push(StandardItem {
-                    label: "Waiting for Turnbuckle Agent Daemon...".to_string(),
+                    label: "Connecting to VPN service...".to_string(),
                     enabled: false,
                     ..Default::default()
                 }.into());
@@ -552,7 +552,7 @@ mod windows_tray {
             let p_lbl = to_wide(&format!("Open {} Portal", s.branding.app_name));
             AppendMenuW(menu, MF_STRING, CMD_PORTAL, p_lbl.as_ptr());
         } else {
-            let w_lbl = to_wide("Waiting for Turnbuckle Agent Daemon...");
+            let w_lbl = to_wide("Connecting to VPN service...");
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w_lbl.as_ptr());
         }
 
@@ -900,7 +900,7 @@ mod macos_tray {
         let tooltip = snap
             .as_ref()
             .map(|s| format!("{} — {}", s.branding.app_name, format_status_label(s)))
-            .unwrap_or_else(|| "Turnbuckle — Waiting for Agent".to_string());
+            .unwrap_or_else(|| "VPN Client — Connecting...".to_string());
 
         let status_bar = NSStatusBar::systemStatusBar();
         let status_item = status_bar.statusItemWithLength(-1.0); // NSVariableStatusItemLength
@@ -925,7 +925,7 @@ mod macos_tray {
         let status_lbl = snap
             .as_ref()
             .map(|s| format!("{}: {}", s.branding.app_name, format_status_label(s)))
-            .unwrap_or_else(|| "Waiting for Turnbuckle Agent Daemon...".to_string());
+            .unwrap_or_else(|| "Connecting to VPN service...".to_string());
         menu.addItem(&make_item(mtm, &status_lbl, false, None, &mut actions, None));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
 

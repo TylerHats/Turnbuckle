@@ -55,7 +55,7 @@ impl Default for SmtpSettings {
             port: 587,
             username: String::new(),
             password: String::new(),
-            from_email: "noreply@turnbuckle.local".to_string(),
+            from_email: String::new(),
             from_name: "Turnbuckle VPN".to_string(),
             tls_mode: "starttls".to_string(),
         }
@@ -82,7 +82,7 @@ impl Default for SigningSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            endpoint_url: "http://10.10.10.20:5000".to_string(),
+            endpoint_url: String::new(),
             auth_mode: "none".to_string(),
             api_key: String::new(),
             custom_header: "X-API-Key".to_string(),
