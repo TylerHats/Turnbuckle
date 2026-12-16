@@ -6,14 +6,27 @@ RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-# Stage 2: Build Rust Control Plane
-FROM rust:1-bookworm AS rust-builder
+# Stage 2: Build Rust Control Plane (native cross-compile on BUILDPLATFORM — avoids slow QEMU emulation)
+FROM --platform=$BUILDPLATFORM rust:1-bookworm AS rust-builder
+ARG TARGETARCH
 WORKDIR /build
-RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      pkg-config gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
+    && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY branding/ ./branding/
 COPY crates/ ./crates/
-RUN cargo build --release -p turnbuckle-server
+RUN if [ "$TARGETARCH" = "arm64" ]; then \
+      rustup target add aarch64-unknown-linux-gnu && \
+      CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+      AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+      cargo build --release --target aarch64-unknown-linux-gnu -p turnbuckle-server && \
+      cp target/aarch64-unknown-linux-gnu/release/turnbuckle-server /build/turnbuckle-server; \
+    else \
+      cargo build --release -p turnbuckle-server && \
+      cp target/release/turnbuckle-server /build/turnbuckle-server; \
+    fi
 
 # Stage 3: Hardened Runtime Image
 FROM debian:trixie-slim
@@ -29,7 +42,7 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get inst
     && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin turnbuckle
 
 WORKDIR /app
-COPY --from=rust-builder /build/target/release/turnbuckle-server /usr/local/bin/turnbuckle-server
+COPY --from=rust-builder /build/turnbuckle-server /usr/local/bin/turnbuckle-server
 COPY --from=web-builder /build/web/dist /app/web/dist
 COPY branding/ /app/branding-defaults/
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
