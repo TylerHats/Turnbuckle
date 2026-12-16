@@ -5,6 +5,12 @@ on:
     types:
       - published
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing GitHub Release tag to attach assets to (e.g. v1.0.0)'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -22,7 +28,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 gcc-aarch64-linux-gnu
+            gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 gcc-aarch64-linux-gnu libc6-dev-arm64-cross linux-libc-dev-arm64-cross
 
       - name: Add targets
         run: rustup target add x86_64-pc-windows-gnu aarch64-unknown-linux-gnu
@@ -30,7 +36,8 @@ jobs:
       - name: Build Linux amd64 & arm64 + Windows amd64 agents
         run: |
           cargo build --release -p turnbuckle-agent -p turnbuckle-tray
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+          CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
             cargo build --release --target aarch64-unknown-linux-gnu -p turnbuckle-agent -p turnbuckle-tray
           cargo build --release --target x86_64-pc-windows-gnu -p turnbuckle-agent -p turnbuckle-tray
           python3 scripts/verify_pe_headers.py \
@@ -47,7 +54,8 @@ jobs:
           sha256sum dist/* > dist/SHA256SUMS.txt
 
       - name: Upload release assets
-        if: github.event_name == 'release'
+        if: github.event_name == 'release' || inputs.release_tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.event.release.tag_name }}" dist/* --clobber
+          TARGET_TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+        run: gh release upload "$TARGET_TAG" dist/* --clobber
