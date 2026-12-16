@@ -135,6 +135,28 @@ impl Permission {
         .into_iter()
         .collect()
     }
+
+    /// Control-plane permissions. Tenant role editors must not grant these.
+    pub fn is_system(self) -> bool {
+        matches!(
+            self,
+            Self::SystemSettingsRead
+                | Self::SystemSettingsWrite
+                | Self::SystemTenantsManage
+                | Self::SystemBridgesManage
+                | Self::SystemOidcManage
+                | Self::SystemRelayManage
+                | Self::SystemBrandingManage
+                | Self::SystemSmtpManage
+                | Self::SystemSigningManage
+                | Self::SystemBackupsManage
+                | Self::SystemUpdatesManage
+                | Self::SystemAuditRead
+                | Self::SystemAuditExport
+                | Self::SystemSiemManage
+                | Self::SystemDownloadSafetyManage
+        )
+    }
 }
 
 /// Optional enterprise modules toggleable independently per tenant.
@@ -196,6 +218,12 @@ pub struct SessionAuthPolicy {
     pub require_oidc: bool,
     pub allow_local_auth: bool,
     pub require_admin_device_approval: bool,
+    /// Scheduled WireGuard key rotation interval in days (0 = disabled).
+    #[serde(default)]
+    pub wg_key_rotation_days: u32,
+    /// Automatic cleanup TTL in hours for unassigned floating devices (0 = never).
+    #[serde(default)]
+    pub floating_device_expiry_hours: u32,
 }
 
 impl Default for SessionAuthPolicy {
@@ -210,6 +238,8 @@ impl Default for SessionAuthPolicy {
             require_oidc: false,
             allow_local_auth: true,
             require_admin_device_approval: false,
+            wg_key_rotation_days: 0,
+            floating_device_expiry_hours: 0,
         }
     }
 }
@@ -486,6 +516,7 @@ pub enum ControlWsMessage {
     SessionExpiringSoon { expires_at: DateTime<Utc>, seconds_remaining: u64 },
     ReauthRequired { reason: String, login_url: String },
     OtaUpdateAvailable { version: String, sha256: String, download_url: String, mandatory: bool },
+    RotateKeyRequired { reason: String },
     RequestPostureRefresh,
     EndpointCandidate { public_addr: String, local_addrs: Vec<String> },
     ActivityHeartbeat { rx_bytes: u64, tx_bytes: u64, user_active: bool },
@@ -493,6 +524,30 @@ pub enum ControlWsMessage {
     SelectExitNode { exit_node_device_id: Option<Uuid> },
     Ping { ts: i64 },
     Pong { ts: i64 },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_proto_forward_backward_compat() {
+        // Older server/client payload lacking newly added optional fields still deserializes cleanly
+        let legacy_policy = r#"{"mode":"rolling_window","idle_timeout_secs":3600,"max_lifetime_secs":86400,"warn_before_secs":300,"require_mfa":false,"require_passkey":false,"require_oidc":false,"allow_local_auth":true,"require_admin_device_approval":false}"#;
+        let parsed: SessionAuthPolicy = serde_json::from_str(legacy_policy).unwrap();
+        assert_eq!(parsed.wg_key_rotation_days, 0);
+        assert_eq!(parsed.floating_device_expiry_hours, 0);
+
+        let ota_json = serde_json::json!({
+            "type": "ota_update_available",
+            "version": "0.2.0",
+            "sha256": "deadbeef",
+            "download_url": "https://vpn.example.com/api/public/download/file/linux/amd64",
+            "mandatory": true
+        });
+        let msg: ControlWsMessage = serde_json::from_value(ota_json).unwrap();
+        assert!(matches!(msg, ControlWsMessage::OtaUpdateAvailable { mandatory: true, .. }));
+    }
 }
 
 /// Local IPC contract between `turnbuckle-agent` daemon and `turnbuckle-tray`.

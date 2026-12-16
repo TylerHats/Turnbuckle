@@ -90,6 +90,18 @@ export const App: React.FC = () => {
     return <PublicDownloadPage prekeyedToken={prekeyedMatch[1]} />;
   }
 
+  const resetTokenPresent =
+    path.startsWith('/reset-password') && new URLSearchParams(window.location.search).has('token');
+  if (resetTokenPresent) {
+    return (
+      <LoginPage
+        branding={branding}
+        onSuccess={refreshSessionAndHealth}
+        onGoDownloads={() => setView('downloads')}
+      />
+    );
+  }
+
   if (view === 'downloads' || (!user && path.startsWith('/download'))) {
     return <PublicDownloadPage onBackToLogin={() => { window.history.pushState({}, '', '/'); setView('self'); }} />;
   }

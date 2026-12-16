@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use turnbuckle_crypto::SecretVault;
 use turnbuckle_db::Database;
 use turnbuckle_proto::{BrandingConfig, ControlWsMessage};
@@ -157,6 +158,11 @@ pub struct UpdaterSettings {
     pub channel: String, // stable | alpha
     pub github_repo: String,
     pub auto_check_enabled: bool,
+    pub auto_sync_windows: bool,
+    pub auto_sync_linux: bool,
+    pub auto_sync_macos: bool,
+    pub auto_push_mandatory_ota: bool,
+    pub last_sync_summary: Option<String>,
     pub last_checked_at: Option<DateTime<Utc>>,
     pub latest_available_version: Option<String>,
     pub latest_release_notes: Option<String>,
@@ -169,10 +175,33 @@ impl Default for UpdaterSettings {
             channel: "stable".to_string(),
             github_repo: "TylerHats/Turnbuckle".to_string(),
             auto_check_enabled: true,
+            auto_sync_windows: false,
+            auto_sync_linux: false,
+            auto_sync_macos: false,
+            auto_push_mandatory_ota: false,
+            last_sync_summary: None,
             last_checked_at: None,
             latest_available_version: None,
             latest_release_notes: None,
             latest_commit_sha: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecuritySettings {
+    pub require_admin_step_up_mfa: bool,
+    pub step_up_window_secs: u64,
+    pub metrics_token: String,
+}
+
+impl Default for SecuritySettings {
+    fn default() -> Self {
+        Self {
+            require_admin_step_up_mfa: false,
+            step_up_window_secs: 600,
+            metrics_token: String::new(),
         }
     }
 }
@@ -225,11 +254,24 @@ impl ControlHub {
         }
     }
 
+    pub async fn send_to_devices(&self, device_ids: &[String], msg: ControlWsMessage) {
+        let guard = self.agent_senders.read().await;
+        for id in device_ids {
+            if let Some(tx) = guard.get(id) {
+                let _ = tx.try_send(msg.clone());
+            }
+        }
+    }
+
     pub async fn broadcast(&self, msg: ControlWsMessage) {
         let senders: Vec<_> = self.agent_senders.read().await.values().cloned().collect();
         for tx in senders {
             let _ = tx.try_send(msg.clone());
         }
+    }
+
+    pub async fn online_count(&self) -> usize {
+        self.online_device_ids.read().await.len()
     }
 
     pub async fn set_adjacency(&self, src: [u8; 32], dsts: HashSet<[u8; 32]>) {
@@ -275,6 +317,11 @@ impl RateLimiter {
         let now = Utc::now().timestamp();
         let cutoff = now - window_secs;
         let mut map = self.buckets.write().await;
+        // Drop idle keys so unbounded client IPs cannot grow this map forever.
+        if map.len() > 4096 {
+            let stale_before = now - 3600;
+            map.retain(|_, entries| entries.back().copied().unwrap_or(0) >= stale_before);
+        }
         let q = map.entry(key.to_string()).or_default();
         while let Some(&front) = q.front() {
             if front < cutoff {
@@ -322,6 +369,15 @@ pub struct PendingDownloadTicket {
     pub expires_at: DateTime<Utc>,
 }
 
+/// TOTP secret held until the user confirms a code. Starting enrollment must not
+/// replace or disable an authenticator that is already on the account.
+#[derive(Clone)]
+pub struct PendingTotpEnrollment {
+    pub secret_enc: String,
+    pub recovery_codes_json: String,
+    pub expires_at: DateTime<Utc>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
@@ -335,15 +391,20 @@ pub struct AppState {
     pub agent_slots_dir: PathBuf,
     pub http_port: u16,
     pub version: String,
+    pub started_at: DateTime<Utc>,
     pub oobe_completed: Arc<RwLock<bool>>,
+    pub oobe_lock: Arc<Mutex<()>>,
     pub proxy_settings: Arc<RwLock<ProxySettings>>,
     pub branding: Arc<RwLock<BrandingConfig>>,
     pub download_semaphore: Arc<tokio::sync::Semaphore>,
     pub pending_oidc: Arc<RwLock<HashMap<String, PendingOidcAuth>>>,
+    pub pending_totp: Arc<RwLock<HashMap<String, PendingTotpEnrollment>>>,
     pub pending_webauthn_reg: Arc<RwLock<HashMap<String, PendingWebauthnReg>>>,
     pub pending_webauthn_auth: Arc<RwLock<HashMap<String, PendingWebauthnAuth>>>,
     pub pending_download_tickets: Arc<RwLock<HashMap<String, PendingDownloadTicket>>>,
     pub http_client: reqwest::Client,
+    pub auth_attempts_total: Arc<AtomicU64>,
+    pub downloads_total: Arc<AtomicU64>,
 }
 
 impl AppState {

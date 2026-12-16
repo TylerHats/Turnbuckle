@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, RwLock};
 use tokio::time::{interval, sleep, Duration};
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 use tracing::{info, warn};
+use turnbuckle_crypto::generate_wireguard_keypair;
 use turnbuckle_proto::{
     AgentIpcRequest, AgentStatusSnapshot, BrandingConfig, ControlWsMessage, DeviceState,
     ExitNodeSummary, PeerMapPayload, RelayNetworkConfig,
@@ -344,6 +345,29 @@ pub async fn run_daemon_loop(
                                             ControlWsMessage::OtaUpdateAvailable { version: _, sha256, download_url, mandatory } => {
                                                 if mandatory {
                                                     let _ = perform_ota_update(&client, &download_url, &sha256).await;
+                                                }
+                                            }
+                                            ControlWsMessage::RotateKeyRequired { reason } => {
+                                                info!("Control plane requested WireGuard key rotation: {reason}");
+                                                let mut kp = generate_wireguard_keypair();
+                                                let state_copy = cfg.read().await.clone();
+                                                if let (Some(did), Some(dsec)) = (state_copy.device_id.as_deref(), state_copy.device_secret.as_deref()) {
+                                                    let url = format!("{}/api/agent/rotate-key", state_copy.server_url.trim_end_matches('/'));
+                                                    if let Ok(resp) = client
+                                                        .post(&url)
+                                                        .header("x-device-id", did)
+                                                        .header("x-device-secret", dsec)
+                                                        .json(&serde_json::json!({ "wg_public_key": kp.public_key_b64 }))
+                                                        .send()
+                                                        .await
+                                                    {
+                                                        if resp.status().is_success() {
+                                                            let mut guard = cfg.write().await;
+                                                            std::mem::swap(&mut guard.wg_private_key_b64, &mut kp.private_key_b64);
+                                                            std::mem::swap(&mut guard.wg_public_key_b64, &mut kp.public_key_b64);
+                                                            let _ = save_state(&state_dir, &guard);
+                                                        }
+                                                    }
                                                 }
                                             }
                                             ControlWsMessage::RequestPostureRefresh => {

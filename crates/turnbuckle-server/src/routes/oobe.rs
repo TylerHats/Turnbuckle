@@ -226,6 +226,7 @@ pub async fn complete_oobe(
     State(state): State<AppState>,
     Json(req): Json<CompleteOobeReq>,
 ) -> impl IntoResponse {
+    let _guard = state.oobe_lock.lock().await;
     if *state.oobe_completed.read().await {
         return (
             StatusCode::CONFLICT,

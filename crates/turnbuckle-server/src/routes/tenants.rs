@@ -244,6 +244,25 @@ pub async fn add_tenant_user(
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantUsersManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    let roles = state
+        .db
+        .list_roles(Some(&tenant_id))
+        .await
+        .unwrap_or_default();
+    let Some(role) = roles.into_iter().find(|r| r.id == req.role_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "unknown_role"})),
+        )
+            .into_response();
+    };
+    if !auth.user.is_global_admin && role.permissions.iter().any(|p| p.is_system()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "cannot_assign_system_role"})),
+        )
+            .into_response();
+    }
     let user = match state.db.get_user_by_email(&req.email).await.unwrap_or(None) {
         Some(u) => u,
         None => {
@@ -312,6 +331,25 @@ pub async fn upsert_tenant_role(
     };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantRolesManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    if let Some(id) = req.id.as_deref() {
+        if let Some(existing) = state.db.get_role_by_id(id).await.unwrap_or(None) {
+            let same_tenant = existing.tenant_id.as_deref() == Some(tenant_id.as_str());
+            if existing.is_builtin || !same_tenant {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({"error": "cannot_modify_role"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    if !auth.user.is_global_admin && req.permissions.iter().any(|p| p.is_system()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "system_permissions_require_global_admin"})),
+        )
+            .into_response();
     }
     match state
         .db

@@ -105,6 +105,16 @@ pub async fn security_headers_middleware(req: Request<Body>, next: Next) -> Resp
         header::CONTENT_SECURITY_POLICY,
         "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-src https://challenges.cloudflare.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'".parse().unwrap(),
     );
+    headers.insert(
+        header::STRICT_TRANSPORT_SECURITY,
+        "max-age=15552000".parse().unwrap(),
+    );
+    headers.insert(
+        "permissions-policy",
+        "camera=(), microphone=(), geolocation=(), payment=()".parse().unwrap(),
+    );
+    headers.insert("cross-origin-opener-policy", "same-origin".parse().unwrap());
+    headers.insert("x-dns-prefetch-control", "off".parse().unwrap());
     resp
 }
 
@@ -119,6 +129,7 @@ pub async fn oobe_gate_middleware(
         && path.starts_with("/api/")
         && !path.starts_with("/api/oobe")
         && !path.starts_with("/api/health")
+        && !path.starts_with("/api/readyz")
         && !path.starts_with("/api/branding/public")
     {
         return (
@@ -138,6 +149,7 @@ pub struct AuthContext {
     pub user: UserRecord,
     pub session_id: String,
     pub mfa_verified: bool,
+    pub mfa_verified_at: Option<chrono::DateTime<Utc>>,
     pub memberships: Vec<UserTenantMembership>,
     pub client_ip: String,
 }
@@ -220,21 +232,17 @@ pub async fn authenticate_request(
         let proxy = state.proxy_settings.read().await;
         let expected_origin = origin_of(&proxy.public_url);
         let req_origin = format!("{}://{}", cinfo.proto, cinfo.host);
-        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            if origin != expected_origin && origin != req_origin {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({ "error": "csrf_origin_mismatch" })),
-                ));
-            }
-        } else if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
-            let ref_origin = origin_of(referer);
-            if ref_origin != expected_origin && ref_origin != req_origin {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({ "error": "csrf_referer_mismatch" })),
-                ));
-            }
+        let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "csrf_origin_required" })),
+            ));
+        };
+        if origin != expected_origin && origin != req_origin {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "csrf_origin_mismatch" })),
+            ));
         }
     }
 
@@ -278,9 +286,38 @@ pub async fn authenticate_request(
         user,
         session_id: sess.id,
         mfa_verified: sess.mfa_verified,
+        mfa_verified_at: sess.mfa_verified_at,
         memberships,
         client_ip: cinfo.ip.to_string(),
     })
+}
+
+pub async fn require_admin_step_up(
+    state: &AppState,
+    auth: &AuthContext,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let sec = state
+        .db
+        .get_setting_secret::<crate::state::SecuritySettings>(&state.vault, "security_settings")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if !sec.require_admin_step_up_mfa {
+        return Ok(());
+    }
+    let window = chrono::Duration::seconds(sec.step_up_window_secs.max(60) as i64);
+    let fresh = auth
+        .mfa_verified_at
+        .map(|ts| Utc::now() - ts <= window)
+        .unwrap_or(false);
+    if !fresh {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "step_up_mfa_required" })),
+        ));
+    }
+    Ok(())
 }
 
 fn is_mutating_method(m: &Method) -> bool {

@@ -16,6 +16,7 @@ use chrono::{Duration, Utc};
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::Ordering;
 use turnbuckle_crypto::{
     issue_altcha_challenge, random_token_urlsafe, sha256_hex, verify_altcha_payload, AltchaPayload,
 };
@@ -26,6 +27,34 @@ use crate::services::updater::slot_filename;
 use crate::state::{AppState, DownloadSafetySettings, PendingDownloadTicket, SigningSettings};
 
 const TRAILER_MAGIC: &[u8] = b"\nTURNBUCKLE_CONFIG_V1:";
+
+fn safe_display_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '\'' | '"' | '`' | '$' | '\\' | '<' | '>'))
+        .take(64)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Turnbuckle".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn slug_filename(name: &str) -> String {
+    let slug: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(48)
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "Turnbuckle".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 #[derive(Serialize)]
 pub struct PublicDownloadMeta {
@@ -226,11 +255,22 @@ async fn build_installer_payload(
     let cfg_bytes = serde_json::to_vec(&cfg_json)?;
 
     // Check if an uploaded/built agent binary slot exists
+    let slot_arch = if clean_os == "macos" { "universal" } else { clean_arch.as_str() };
     let slot_file = state
         .agent_slots_dir
         .join(&clean_os)
-        .join(&clean_arch)
-        .join(slot_filename(&clean_os, &clean_arch));
+        .join(slot_arch)
+        .join(slot_filename(&clean_os, slot_arch));
+
+    let safe_app = safe_display_name(&branding.app_name);
+    let file_slug = slug_filename(&branding.app_name);
+    let safe_token = enrollment_token
+        .map(|t| {
+            t.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .collect::<String>()
+        })
+        .unwrap_or_default();
 
     if slot_file.exists() {
         let mut bin = std::fs::read(&slot_file)?;
@@ -244,19 +284,45 @@ async fn build_installer_payload(
                 .await
             {
                 if sign_cfg.enabled && sign_cfg.auto_sign_downloads {
-                    let fname = format!("{}-{}-{}.exe", branding.app_name.to_lowercase(), clean_os, clean_arch);
+                    let fname = format!("{}-{}-{}.exe", file_slug.to_lowercase(), clean_os, clean_arch);
                     if let Ok((signed, _)) = signing::sign_pe_bytes(&sign_cfg, &fname, bin.clone()).await {
                         bin = signed;
                     }
                 }
             }
-            let out_name = format!(
-                "{}-installer-{}-{}.exe",
-                branding.app_name.replace(' ', "-"),
-                clean_os,
-                clean_arch
-            );
+            let out_name = format!("{file_slug}-installer-{clean_os}-{clean_arch}.exe");
             return Ok((out_name, bin));
+        }
+        if clean_os == "macos" {
+            // Never append raw trailer bytes to a signed/structured macOS .pkg XAR archive.
+            // Serve a clean .command launcher that writes bootstrap.json, fetches + verifies the .pkg, and installs it.
+            let server = proxy.public_url.trim_end_matches('/');
+            let pkg_sha = sha256_hex(&bin);
+            let pkg_url = if safe_token.is_empty() {
+                format!("{server}/api/public/download/raw-pkg/macos/universal")
+            } else {
+                format!("{server}/api/public/download/raw-pkg/macos/universal?token={safe_token}")
+            };
+            let tok_arg = if safe_token.is_empty() {
+                String::new()
+            } else {
+                format!(" --token '{safe_token}'")
+            };
+            let cmd_script = format!(
+                "#!/usr/bin/env bash\nset -euo pipefail\n\
+                 echo \"Installing {safe_app} macOS agent...\"\n\
+                 sudo mkdir -p /etc/turnbuckle\n\
+                 sudo tee /etc/turnbuckle/bootstrap.json >/dev/null <<'EOF'\n{}\nEOF\n\
+                 sudo chmod 600 /etc/turnbuckle/bootstrap.json\n\
+                 PKG_TMP=\"$(mktemp /tmp/turnbuckle-XXXXXX.pkg)\"\n\
+                 trap 'rm -f \"$PKG_TMP\"' EXIT\n\
+                 curl -fsSL '{pkg_url}' -o \"$PKG_TMP\"\n\
+                 echo '{pkg_sha}  '$PKG_TMP | shasum -a 256 -c -\n\
+                 sudo installer -pkg \"$PKG_TMP\" -target /\n\
+                 /usr/local/bin/turnbuckle-agent enroll --server '{server}'{tok_arg}\n",
+                serde_json::to_string_pretty(&cfg_json)?
+            );
+            return Ok((format!("{file_slug}-install-macos.command"), cmd_script.into_bytes()));
         }
         bin.extend_from_slice(TRAILER_MAGIC);
         bin.extend_from_slice(&cfg_bytes);
@@ -265,29 +331,30 @@ async fn build_installer_payload(
 
     // Fallback: generate a clean branded cross-platform bootstrap installer script
     let server = proxy.public_url.trim_end_matches('/');
-    let tok_arg = enrollment_token
-        .map(|t| format!(" --token \"{t}\""))
-        .unwrap_or_default();
+    let tok_arg = if safe_token.is_empty() {
+        String::new()
+    } else {
+        format!(" --token '{safe_token}'")
+    };
 
     if clean_os == "windows" {
         let ps1 = format!(
-            "# {} Windows Endpoint Bootstrap Installer\n\
+            "# {safe_app} Windows Endpoint Bootstrap Installer\n\
              $ErrorActionPreference = 'Stop'\n\
-             $ServerUrl = '{}'\n\
-             Write-Host 'Installing {} agent from' $ServerUrl\n\
-             # Future signed PE slot binary will replace this bootstrap script automatically.\n\
-             Write-Host 'Enrollment command: turnbuckle-agent.exe enroll --server' $ServerUrl '{}'\n",
-            branding.app_name, server, branding.app_name, tok_arg
+             $ServerUrl = '{server}'\n\
+             Write-Host 'Installing {safe_app} agent from' $ServerUrl\n\
+             # Upload or sync the signed Windows PE slot binary under System Admin -> Updates to deliver an .exe.\n\
+             Write-Host 'Enrollment command: turnbuckle-agent.exe enroll --server' $ServerUrl '{tok_arg}'\n"
         );
         Ok((
-            format!("{}-bootstrap-{}.ps1", branding.app_name.replace(' ', "-"), clean_arch),
+            format!("{file_slug}-bootstrap-{clean_arch}.ps1"),
             ps1.into_bytes(),
         ))
     } else {
         let sh = format!(
             "#!/usr/bin/env bash\nset -euo pipefail\n\
-             SERVER_URL=\"{server}\"\n\
-             echo \"Installing {} endpoint agent for {clean_os}/{clean_arch}...\"\n\
+             SERVER_URL='{server}'\n\
+             echo \"Installing {safe_app} endpoint agent for {clean_os}/{clean_arch}...\"\n\
              mkdir -p /etc/turnbuckle\n\
              cat > /etc/turnbuckle/bootstrap.json <<'EOF'\n{}\nEOF\n\
              chmod 600 /etc/turnbuckle/bootstrap.json\n\
@@ -296,13 +363,78 @@ async fn build_installer_payload(
              else\n\
                echo \"Bootstrap config written to /etc/turnbuckle/bootstrap.json. Place turnbuckle-agent binary in /usr/local/bin/turnbuckle-agent.\"\n\
              fi\n",
-            branding.app_name,
             serde_json::to_string_pretty(&cfg_json)?
         );
         Ok((
-            format!("{}-install-{}-{}.sh", branding.app_name.to_lowercase().replace(' ', "-"), clean_os, clean_arch),
+            format!("{}-install-{clean_os}-{clean_arch}.sh", file_slug.to_lowercase()),
             sh.into_bytes(),
         ))
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RawPkgQuery {
+    pub token: Option<String>,
+}
+
+pub async fn download_raw_macos_pkg(
+    State(state): State<AppState>,
+    AxumPath((os, arch)): AxumPath<(String, String)>,
+    Query(q): Query<RawPkgQuery>,
+) -> impl IntoResponse {
+    if !os.eq_ignore_ascii_case("macos") {
+        return (StatusCode::NOT_FOUND, "Only macOS .pkg downloads are served here").into_response();
+    }
+    let safety = state
+        .db
+        .get_setting_secret::<DownloadSafetySettings>(&state.vault, "download_safety")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if let Some(tok) = q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let hash = sha256_hex(tok.as_bytes());
+        let mut valid = false;
+        if let Ok(tenants) = state.db.list_tenants().await {
+            for t in tenants {
+                if let Ok(toks) = state.db.list_enrollment_tokens(&t.id).await {
+                    if let Some(found) = toks.into_iter().find(|tk| tk.token_hash == hash) {
+                        valid = found.revoked_at.is_none()
+                            && found.expires_at.map(|e| e > Utc::now()).unwrap_or(true)
+                            && (found.max_uses <= 0 || found.use_count < found.max_uses);
+                        break;
+                    }
+                }
+            }
+        }
+        if !valid {
+            return (StatusCode::NOT_FOUND, "Pre-keyed token invalid").into_response();
+        }
+    } else if !safety.public_downloads_enabled {
+        return (StatusCode::FORBIDDEN, "Public downloads are disabled").into_response();
+    }
+    let slot_arch = if arch.trim().is_empty() { "universal" } else { arch.trim() };
+    let path = state
+        .agent_slots_dir
+        .join("macos")
+        .join(slot_arch)
+        .join(slot_filename("macos", slot_arch));
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            state.downloads_total.fetch_add(1, Ordering::Relaxed);
+            let sha = sha256_hex(&bytes);
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", slot_filename("macos", slot_arch))),
+                    (header::HeaderName::from_static("x-turnbuckle-sha256"), sha),
+                ],
+                Body::from(bytes),
+            )
+                .into_response()
+        }
+        Err(_) => (StatusCode::NOT_FOUND, "macOS package slot not uploaded").into_response(),
     }
 }
 
@@ -344,18 +476,21 @@ pub async fn download_public_file(
     };
 
     match build_installer_payload(&state, &os, &arch, None).await {
-        Ok((fname, bytes)) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{fname}\""),
-                ),
-            ],
-            Body::from(bytes),
-        )
-            .into_response(),
+        Ok((fname, bytes)) => {
+            state.downloads_total.fetch_add(1, Ordering::Relaxed);
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{fname}\""),
+                    ),
+                ],
+                Body::from(bytes),
+            )
+                .into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -391,18 +526,21 @@ pub async fn download_prekeyed_file(
     };
 
     match build_installer_payload(&state, &os, &arch, Some(&token)).await {
-        Ok((fname, bytes)) => (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"{fname}\""),
-                ),
-            ],
-            Body::from(bytes),
-        )
-            .into_response(),
+        Ok((fname, bytes)) => {
+            state.downloads_total.fetch_add(1, Ordering::Relaxed);
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{fname}\""),
+                    ),
+                ],
+                Body::from(bytes),
+            )
+                .into_response()
+        }
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }

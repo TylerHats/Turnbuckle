@@ -21,6 +21,15 @@ use crate::middleware::{authenticate_request, peer_ip_opt};
 use crate::services::{alerts, peermap};
 use crate::state::AppState;
 
+fn conf_line(value: &str) -> String {
+    value
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 pub async fn list_my_devices(
     State(state): State<AppState>,
     connect: Option<ConnectInfo<SocketAddr>>,
@@ -87,11 +96,13 @@ pub async fn create_standard_wg_config(
     } else {
         tenant.overlay_cidr.clone()
     };
+    let safe_name = conf_line(&req.name);
+    let safe_tenant = conf_line(&tenant.name);
     let rec = WgStaticConfigRecord {
         id: Uuid::new_v4().to_string(),
         tenant_id: tenant.id.clone(),
         user_id: auth.user.id.clone(),
-        name: req.name.trim().to_string(),
+        name: if safe_name.is_empty() { "profile".to_string() } else { safe_name },
         wg_public_key: kp.public_key_b64.clone(),
         overlay_ip: ip.clone(),
         allowed_ips: allowed_ips.clone(),
@@ -108,18 +119,25 @@ pub async fn create_standard_wg_config(
     let relay_cfg = state.relay.get_config().await;
     let mut conf = format!(
         "[Interface]\n# Turnbuckle Static Profile ({})\nPrivateKey = {}\nAddress = {}/32\n",
-        tenant.name, kp.private_key_b64, ip
+        safe_tenant, kp.private_key_b64, ip
     );
     if tenant.dns_policy.use_vpn_dns && !tenant.dns_policy.upstream_servers.is_empty() {
-        conf.push_str(&format!("DNS = {}\n", tenant.dns_policy.upstream_servers.join(", ")));
+        conf.push_str(&format!(
+            "DNS = {}\n",
+            conf_line(&tenant.dns_policy.upstream_servers.join(", "))
+        ));
     }
     for p in peers.into_iter().filter(|d| d.is_escape_endpoint || d.is_exit_node).take(3) {
-        let ep = p
-            .last_endpoint
-            .unwrap_or_else(|| format!("{}:51820", relay_cfg.public_host));
+        let ep = conf_line(
+            &p.last_endpoint
+                .unwrap_or_else(|| format!("{}:51820", relay_cfg.public_host)),
+        );
         conf.push_str(&format!(
             "\n[Peer]\n# {}\nPublicKey = {}\nAllowedIPs = {}\nEndpoint = {}\nPersistentKeepalive = 25\n",
-            p.name, p.wg_public_key, allowed_ips, ep
+            conf_line(&p.name),
+            conf_line(&p.wg_public_key),
+            conf_line(&allowed_ips),
+            ep
         ));
     }
 
@@ -166,9 +184,15 @@ pub async fn revoke_my_wg_config(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
+    let list = state.db.list_wg_static_configs(&tenant_id).await.unwrap_or_default();
+    let Some(cfg) = list.into_iter().find(|c| c.id == cfg_id) else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "config_not_found"}))).into_response();
+    };
+    if cfg.user_id != auth.user.id && !auth.user.is_global_admin {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
     let _ = state.db.revoke_wg_static_config(&cfg_id, &tenant_id).await;
     peermap::push_tenant_peer_maps(&state, &tenant_id).await;
-    let _ = auth;
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -195,8 +219,19 @@ pub async fn submit_jit_request(
     let Ok(Some(tenant)) = state.db.get_tenant(&req.tenant_id).await else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "tenant_not_found"}))).into_response();
     };
+    if !auth.user.is_global_admin && !auth.accessible_tenant_ids().contains(&tenant.id) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "no_tenant_access"}))).into_response();
+    }
     if !tenant.modules.jit_temporary_access {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "jit_module_disabled"}))).into_response();
+    }
+    let Ok(Some(dev)) = state.db.get_device(&req.device_id).await else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "device_not_found"}))).into_response();
+    };
+    if dev.tenant_id != tenant.id
+        || (!auth.user.is_global_admin && dev.owner_user_id.as_deref() != Some(auth.user.id.as_str()))
+    {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "device_not_owned"}))).into_response();
     }
     let rec = JitRequestRecord {
         id: Uuid::new_v4().to_string(),

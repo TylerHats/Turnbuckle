@@ -13,13 +13,11 @@ use axum::{
 };
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use chrono::{Duration, Utc};
-use openidconnect::{
-    core::{CoreAuthenticationFlow, CoreClient, CoreProviderMetadata},
-    AuthorizationCode, ClientId, ClientSecret, CsrfToken, IssuerUrl, Nonce, PkceCodeChallenge,
-    PkceCodeVerifier, RedirectUrl, Scope, TokenResponse,
-};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 use turnbuckle_crypto::{
     create_totp_setup, hash_password, random_token_urlsafe, sha256_hex, verify_password,
     verify_totp_code,
@@ -30,8 +28,16 @@ use uuid::Uuid;
 use webauthn_rs::prelude::{Passkey, PublicKeyCredential, RegisterPublicKeyCredential};
 
 use crate::middleware::{authenticate_request, extract_client_info, SESSION_COOKIE_NAME};
-use crate::services::{alerts, peermap, smtp};
-use crate::state::{AppState, PendingOidcAuth, PendingWebauthnAuth, PendingWebauthnReg, SmtpSettings};
+use crate::services::{alerts, oidc as oidc_svc, peermap, smtp};
+use crate::state::{
+    AppState, PendingOidcAuth, PendingTotpEnrollment, PendingWebauthnAuth, PendingWebauthnReg,
+    SmtpSettings,
+};
+
+fn dummy_argon2_hash() -> &'static str {
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    DUMMY.get_or_init(|| hash_password("turnbuckle-unknown-user-timing-pad").expect("dummy argon2"))
+}
 
 async fn issue_session_cookie_and_json(
     state: &AppState,
@@ -86,6 +92,7 @@ pub async fn login_local(
     headers: HeaderMap,
     Json(req): Json<LocalLoginReq>,
 ) -> impl IntoResponse {
+    state.auth_attempts_total.fetch_add(1, Ordering::Relaxed);
     let trusted = state.trusted_proxy_nets().await;
     let cinfo = extract_client_info(connect.map(|c| c.0), &headers, &trusted);
     let rl_key = format!("login:{}", cinfo.ip);
@@ -98,20 +105,15 @@ pub async fn login_local(
     }
 
     let Ok(Some(user)) = state.db.get_user_by_email(&req.email).await else {
+        let _ = verify_password(&req.password, dummy_argon2_hash());
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "invalid_credentials" })),
         )
             .into_response();
     };
-    if user.disabled {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({ "error": "account_disabled" })),
-        )
-            .into_response();
-    }
     let Some(pw_hash) = user.password_hash.as_deref() else {
+        let _ = verify_password(&req.password, dummy_argon2_hash());
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "sso_required" })),
@@ -139,6 +141,13 @@ pub async fn login_local(
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "invalid_credentials" })),
+        )
+            .into_response();
+    }
+    if user.disabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "account_disabled" })),
         )
             .into_response();
     }
@@ -282,13 +291,14 @@ pub async fn totp_begin(
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     };
     let rc_json = serde_json::to_string(&setup.recovery_codes_hashes).unwrap();
-    if let Err(e) = state
-        .db
-        .update_user_totp(&auth.user.id, Some(&secret_enc), false, Some(&rc_json))
-        .await
-    {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response();
-    }
+    state.pending_totp.write().await.insert(
+        auth.user.id.clone(),
+        PendingTotpEnrollment {
+            secret_enc,
+            recovery_codes_json: rc_json,
+            expires_at: Utc::now() + Duration::minutes(10),
+        },
+    );
 
     let qr_svg = qrcode::QrCode::new(setup.otpauth_uri.as_bytes())
         .map(|c| c.render::<qrcode::render::svg::Color>().min_dimensions(200, 200).build())
@@ -319,22 +329,54 @@ pub async fn totp_confirm(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
-    let Some(enc) = auth.user.totp_secret_enc.as_deref() else {
+    let Some(pending) = state.pending_totp.write().await.remove(&auth.user.id) else {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "totp_not_initialized" }))).into_response();
     };
-    let secret_b32 = state.vault.decrypt("user-totp", enc).unwrap_or_default();
+    if pending.expires_at < Utc::now() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "totp_enrollment_expired" }))).into_response();
+    }
+    let secret_b32 = state.vault.decrypt("user-totp", &pending.secret_enc).unwrap_or_default();
     if !verify_totp_code(&secret_b32, &req.code) {
+        state.pending_totp.write().await.insert(auth.user.id.clone(), pending);
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "invalid_totp_code" }))).into_response();
     }
-    let _ = state
+    if let Err(e) = state
         .db
         .update_user_totp(
             &auth.user.id,
-            Some(enc),
+            Some(&pending.secret_enc),
             true,
-            auth.user.recovery_codes_json.as_deref(),
+            Some(&pending.recovery_codes_json),
         )
-        .await;
+        .await
+    {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
+pub async fn step_up_mfa(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    method: Method,
+    Json(req): Json<TotpConfirmReq>,
+) -> impl IntoResponse {
+    let auth = match authenticate_request(&state, &headers, connect.map(|c| c.0), true, &method).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if !auth.user.totp_enabled {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "totp_not_enabled" }))).into_response();
+    }
+    let secret_enc = auth.user.totp_secret_enc.as_deref().unwrap_or("");
+    let secret_b32 = state.vault.decrypt("user-totp", secret_enc).unwrap_or_default();
+    if !verify_totp_code(&secret_b32, &req.code) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid_totp" }))).into_response();
+    }
+    if let Err(e) = state.db.touch_web_session_mfa_verified(&auth.session_id).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+    }
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -513,18 +555,45 @@ pub async fn passkey_login_finish(
     let webauthn = state.build_webauthn().await.unwrap();
     match webauthn.finish_passkey_authentication(&req.credential, &pending.state) {
         Ok(auth_res) => {
+            let new_count = auth_res.counter() as i64;
             let stored = state.db.list_passkeys_for_user(&pending.user_id).await.unwrap_or_default();
             for row in stored {
                 if let Ok(mut pk) = serde_json::from_str::<Passkey>(&row.passkey_json) {
                     if pk.cred_id() == auth_res.cred_id() {
+                        if row.sign_count > 0 && new_count <= row.sign_count {
+                            let _ = state
+                                .db
+                                .append_audit(
+                                    &state.vault,
+                                    None,
+                                    Some(&pending.user_id),
+                                    None,
+                                    "security.passkey_clone_suspected",
+                                    "passkey",
+                                    Some(&row.id),
+                                    &cinfo.ip.to_string(),
+                                    &serde_json::json!({ "prev_count": row.sign_count, "new_count": new_count }),
+                                )
+                                .await;
+                            return (
+                                StatusCode::FORBIDDEN,
+                                Json(serde_json::json!({ "error": "passkey_clone_suspected" })),
+                            )
+                                .into_response();
+                        }
                         pk.update_credential(&auth_res);
                         let _ = state
                             .db
-                            .update_passkey_json_and_last_used(&row.id, &serde_json::to_string(&pk).unwrap())
+                            .update_passkey_json_and_last_used(
+                                &row.id,
+                                &serde_json::to_string(&pk).unwrap(),
+                                new_count,
+                            )
                             .await;
                     }
                 }
             }
+            state.auth_attempts_total.fetch_add(1, Ordering::Relaxed);
             let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
             let secure = cinfo.proto == "https";
             match issue_session_cookie_and_json(&state, &pending.user_id, true, &cinfo.ip.to_string(), ua, secure).await {
@@ -550,57 +619,46 @@ pub async fn oidc_start(
     State(state): State<AppState>,
     Query(q): Query<OidcStartQuery>,
 ) -> impl IntoResponse {
+    state.auth_attempts_total.fetch_add(1, Ordering::Relaxed);
     let providers = state.db.list_oidc_providers().await.unwrap_or_default();
     let Some(prov) = providers.into_iter().find(|p| p.id == q.provider_id && p.enabled) else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "oidc_provider_not_found"}))).into_response();
     };
-    let secret = state
-        .vault
-        .decrypt("oidc-client-secret", &prov.client_secret_enc)
-        .unwrap_or_default();
     let proxy = state.proxy_settings.read().await.clone();
     let redirect_uri = format!("{}/api/auth/oidc/callback", proxy.public_url.trim_end_matches('/'));
 
-    let Ok(issuer) = IssuerUrl::new(prov.issuer_url.clone()) else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid_issuer_url"}))).into_response();
-    };
-    let meta = match CoreProviderMetadata::discover_async(issuer, openidconnect::reqwest::async_http_client).await {
+    let disc = match oidc_svc::discover(&state.http_client, &prov.issuer_url).await {
         Ok(m) => m,
         Err(e) => return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": format!("OIDC discovery failed: {e}")}))).into_response(),
     };
-    let client = CoreClient::from_provider_metadata(
-        meta,
-        ClientId::new(prov.client_id),
-        Some(ClientSecret::new(secret)),
-    )
-    .set_redirect_uri(RedirectUrl::new(redirect_uri).unwrap());
-
-    let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
-    let mut auth_req = client
-        .authorize_url(
-            CoreAuthenticationFlow::AuthorizationCode,
-            CsrfToken::new_random,
-            Nonce::new_random,
-        )
-        .set_pkce_challenge(pkce_challenge);
-
-    for sc in prov.scopes.split_whitespace() {
-        auth_req = auth_req.add_scope(Scope::new(sc.to_string()));
-    }
-    let (auth_url, csrf, nonce) = auth_req.url();
+    let (pkce_verifier, pkce_challenge) = oidc_svc::generate_pkce_s256();
+    let csrf_state = random_token_urlsafe(24);
+    let nonce = random_token_urlsafe(24);
+    let auth_url = match oidc_svc::build_auth_url(
+        &disc,
+        &prov.client_id,
+        &redirect_uri,
+        &prov.scopes,
+        &csrf_state,
+        &nonce,
+        &pkce_challenge,
+    ) {
+        Ok(u) => u,
+        Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    };
 
     state.pending_oidc.write().await.insert(
-        csrf.secret().clone(),
+        csrf_state,
         PendingOidcAuth {
             provider_id: prov.id,
-            pkce_verifier: pkce_verifier.secret().clone(),
-            nonce: nonce.secret().clone(),
+            pkce_verifier,
+            nonce,
             device_auth_user_code: q.device_user_code,
             expires_at: Utc::now() + Duration::minutes(10),
         },
     );
 
-    Redirect::temporary(auth_url.as_str()).into_response()
+    Redirect::temporary(&auth_url).into_response()
 }
 
 #[derive(Deserialize)]
@@ -646,64 +704,55 @@ pub async fn oidc_callback(
         .unwrap_or_default();
     let proxy = state.proxy_settings.read().await.clone();
     let redirect_uri = format!("{}/api/auth/oidc/callback", proxy.public_url.trim_end_matches('/'));
-    let issuer = IssuerUrl::new(prov.issuer_url.clone()).unwrap();
-    let meta = match CoreProviderMetadata::discover_async(issuer, openidconnect::reqwest::async_http_client).await {
+    let disc = match oidc_svc::discover(&state.http_client, &prov.issuer_url).await {
         Ok(m) => m,
         Err(e) => return (StatusCode::BAD_GATEWAY, format!("OIDC discovery failed: {e}")).into_response(),
     };
-    let userinfo_url_opt = meta
-        .userinfo_endpoint()
-        .map(|u| u.url().to_string());
-    let client = CoreClient::from_provider_metadata(
-        meta,
-        ClientId::new(prov.client_id.clone()),
-        Some(ClientSecret::new(secret)),
-    )
-    .set_redirect_uri(RedirectUrl::new(redirect_uri).unwrap());
 
-    let token_res = match client
-        .exchange_code(AuthorizationCode::new(code))
-        .set_pkce_verifier(PkceCodeVerifier::new(pending.pkce_verifier))
-        .request_async(openidconnect::reqwest::async_http_client)
-        .await
+    let token_res = match oidc_svc::exchange_code(
+        &state.http_client,
+        &disc,
+        &prov.client_id,
+        &secret,
+        &code,
+        &redirect_uri,
+        &pending.pkce_verifier,
+    )
+    .await
     {
         Ok(t) => t,
         Err(e) => return (StatusCode::UNAUTHORIZED, format!("OIDC token exchange failed: {e}")).into_response(),
     };
 
-    let Some(id_token) = token_res.id_token() else {
+    let Some(id_token) = token_res.id_token.as_deref() else {
         return (StatusCode::UNAUTHORIZED, "OIDC response missing ID token.").into_response();
     };
-    let nonce = Nonce::new(pending.nonce);
-    let claims = match id_token.claims(&client.id_token_verifier(), &nonce) {
+    let claims = match oidc_svc::fetch_jwks_and_verify_id_token(
+        &state.http_client,
+        &disc,
+        id_token,
+        &prov.client_id,
+        &pending.nonce,
+    )
+    .await
+    {
         Ok(c) => c,
         Err(e) => return (StatusCode::UNAUTHORIZED, format!("OIDC ID token verification failed: {e}")).into_response(),
     };
 
     // Fetch raw JSON from OIDC userinfo endpoint for Authentik group claims & verified email fallback
     let mut userinfo_json = serde_json::Value::Null;
-    if let Some(ui_url) = userinfo_url_opt {
-        use openidconnect::OAuth2TokenResponse;
-        let access_tok = token_res.access_token().secret();
-        match state
-            .http_client
-            .get(&ui_url)
-            .bearer_auth(access_tok)
-            .send()
-            .await
-        {
-            Ok(resp) => {
-                if let Ok(val) = resp.json::<serde_json::Value>().await {
-                    userinfo_json = val;
-                }
-            }
+    if let (Some(ui_url), Some(access_tok)) = (disc.userinfo_endpoint.as_deref(), token_res.access_token.as_deref()) {
+        match oidc_svc::fetch_userinfo(&state.http_client, ui_url, access_tok).await {
+            Ok(val) => userinfo_json = val,
             Err(e) => tracing::warn!("OIDC userinfo fetch failed: {e}"),
         }
     }
 
     let email = claims
-        .email()
-        .map(|e| e.as_str().to_lowercase())
+        .email
+        .as_deref()
+        .map(str::to_lowercase)
         .or_else(|| {
             userinfo_json
                 .get("email")
@@ -714,7 +763,7 @@ pub async fn oidc_callback(
     if email.is_empty() {
         return (StatusCode::UNAUTHORIZED, "OIDC ID token missing email claim.").into_response();
     }
-    let email_verified = claims.email_verified().unwrap_or_else(|| {
+    let email_verified = claims.email_verified.unwrap_or_else(|| {
         userinfo_json
             .get("email_verified")
             .and_then(|v| v.as_bool())
@@ -726,6 +775,7 @@ pub async fn oidc_callback(
 
     let groups: Vec<String> = userinfo_json
         .get(&prov.group_claim)
+        .or_else(|| claims.extra.get(&prov.group_claim))
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
@@ -733,13 +783,13 @@ pub async fn oidc_callback(
                 .collect()
         })
         .unwrap_or_default();
-    let is_admin_by_group = !prov.admin_group.trim().is_empty()
-        && groups.iter().any(|g| g == prov.admin_group.trim());
+    let admin_grp = prov.admin_group.trim();
+    let is_admin_by_group = !admin_grp.is_empty() && groups.iter().any(|g| g == admin_grp);
 
     let display = claims
-        .name()
-        .and_then(|n| n.get(None))
-        .map(|s| s.as_str().to_string())
+        .name
+        .as_deref()
+        .map(|s| s.to_string())
         .or_else(|| {
             userinfo_json
                 .get("name")
@@ -749,12 +799,13 @@ pub async fn oidc_callback(
         .unwrap_or_else(|| email.clone());
 
     let user = match state.db.get_user_by_email(&email).await.unwrap_or(None) {
-        Some(u) => {
-            if is_admin_by_group && !u.is_global_admin {
+        Some(mut u) => {
+            if !admin_grp.is_empty() && u.is_global_admin != is_admin_by_group {
                 let _ = state
                     .db
-                    .set_user_disabled_and_global_admin(&u.id, u.disabled, true)
+                    .set_user_global_admin(&u.id, is_admin_by_group)
                     .await;
+                u.is_global_admin = is_admin_by_group;
             }
             u
         }
@@ -766,7 +817,7 @@ pub async fn oidc_callback(
                     &display,
                     None,
                     "oidc",
-                    Some(claims.subject().as_str()),
+                    Some(&claims.sub),
                     is_admin_by_group,
                 )
                 .await
@@ -774,29 +825,33 @@ pub async fn oidc_callback(
         }
     };
 
-    // Sync tenant_group_map memberships (supports {"group": "tenant_slug"} or {"group": {"tenant_slug": "...", "role_id": "..."}})
+    // Two-way sync of tenant_group_map memberships (assign matching groups, de-provision removed groups)
     let mut mapped_any = false;
+    let mut desired_tenants: HashSet<String> = HashSet::new();
+    let mut managed_tenants: HashSet<String> = HashSet::new();
     if let Some(map_obj) = prov.tenant_group_map.as_object() {
-        for g in &groups {
-            if let Some(target) = map_obj.get(g) {
-                let (slug_or_id, role_id) = if let Some(s) = target.as_str() {
-                    (s.to_string(), "role-user".to_string())
-                } else {
-                    (
-                        target
-                            .get("tenant_slug")
-                            .or_else(|| target.get("tenant_id"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string(),
-                        target
-                            .get("role_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("role-user")
-                            .to_string(),
-                    )
-                };
-                if let Ok(Some(t)) = state.db.get_tenant(&slug_or_id).await {
+        for (grp_name, target) in map_obj {
+            let (slug_or_id, role_id) = if let Some(s) = target.as_str() {
+                (s.to_string(), "role-user".to_string())
+            } else {
+                (
+                    target
+                        .get("tenant_slug")
+                        .or_else(|| target.get("tenant_id"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    target
+                        .get("role_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("role-user")
+                        .to_string(),
+                )
+            };
+            if let Ok(Some(t)) = state.db.get_tenant(&slug_or_id).await {
+                managed_tenants.insert(t.id.clone());
+                if groups.iter().any(|g| g == grp_name) {
+                    desired_tenants.insert(t.id.clone());
                     let _ = state
                         .db
                         .assign_user_tenant(&user.id, &t.id, &role_id, !mapped_any)
@@ -805,8 +860,44 @@ pub async fn oidc_callback(
                 }
             }
         }
+        // De-provision user from mapped tenants whose group they no longer hold
+        for managed_tid in managed_tenants {
+            if !desired_tenants.contains(&managed_tid) {
+                let _ = state
+                    .db
+                    .remove_user_tenant_membership(&user.id, &managed_tid)
+                    .await;
+                let _ = state
+                    .db
+                    .revoke_vpn_sessions_for_user(&user.id, Some(&managed_tid))
+                    .await;
+                if let Ok(devs) = state.db.list_devices_for_tenant(&managed_tid).await {
+                    for mut dev in devs
+                        .into_iter()
+                        .filter(|d| d.owner_user_id.as_deref() == Some(user.id.as_str()))
+                    {
+                        dev.state = DeviceState::PausedReauth;
+                        let _ = state.db.update_device(&dev).await;
+                        if let Ok(pm) = peermap::compile_peer_map_for_device(&state, &dev.id).await {
+                            state
+                                .hub
+                                .send_to_device(&dev.id, ControlWsMessage::PeerMapUpdate { payload: pm })
+                                .await;
+                        }
+                    }
+                }
+                peermap::push_tenant_peer_maps(&state, &managed_tid).await;
+            }
+        }
     }
-    if !mapped_any && state.db.list_user_memberships(&user.id).await.map(|m| m.is_empty()).unwrap_or(true) {
+    if !mapped_any
+        && state
+            .db
+            .list_user_memberships(&user.id)
+            .await
+            .map(|m| m.is_empty())
+            .unwrap_or(true)
+    {
         if let Ok(tenants) = state.db.list_tenants().await {
             if let Some(first) = tenants.first() {
                 let role = if is_admin_by_group { "role-global-admin" } else { "role-user" };
@@ -912,7 +1003,14 @@ pub async fn confirm_password_reset(
     let tok_hash = sha256_hex(req.token.as_bytes());
     match state.db.consume_password_reset_token(&tok_hash).await {
         Ok(Some(user_id)) => {
-            let _ = state.db.set_user_password(&user_id, &new_hash).await;
+            if let Err(e) = state.db.set_user_password(&user_id, &new_hash).await {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+            let _ = state.db.delete_web_sessions_for_user(&user_id).await;
             Json(serde_json::json!({ "ok": true })).into_response()
         }
         _ => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid_or_expired_token"}))).into_response(),
@@ -930,8 +1028,23 @@ pub struct DeviceAuthStartReq {
 
 pub async fn device_auth_start(
     State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     Json(req): Json<DeviceAuthStartReq>,
 ) -> impl IntoResponse {
+    let trusted = state.trusted_proxy_nets().await;
+    let cinfo = extract_client_info(connect.map(|c| c.0), &headers, &trusted);
+    if !state
+        .rate_limiter
+        .check_and_record(&format!("device-auth-start:{}", cinfo.ip), 10, 300)
+        .await
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "rate_limited" })),
+        )
+            .into_response();
+    }
     let Ok(Some(dev)) = state.db.get_device(&req.device_id).await else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "device_not_found"}))).into_response();
     };
@@ -977,6 +1090,46 @@ pub struct DeviceAuthApproveReq {
     pub tenant_id: Option<String>,
 }
 
+pub async fn device_auth_lookup(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    method: Method,
+    Query(q): Query<DeviceAuthApproveReq>,
+) -> impl IntoResponse {
+    let auth = match authenticate_request(&state, &headers, connect.map(|c| c.0), false, &method).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if !state
+        .rate_limiter
+        .check_and_record(&format!("device-auth-lookup:{}", auth.user.id), 30, 300)
+        .await
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "rate_limited" })),
+        )
+            .into_response();
+    }
+    let Ok(Some(dar)) = state.db.get_device_auth_by_user_code(&q.user_code).await else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "code_not_found"}))).into_response();
+    };
+    if dar.expires_at < Utc::now() || dar.state != "pending" {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "code_expired_or_used"}))).into_response();
+    }
+    let Ok(Some(dev)) = state.db.get_device(&dar.device_id).await else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "device_not_found"}))).into_response();
+    };
+    Json(serde_json::json!({
+        "device_name": dev.name,
+        "os": dev.os,
+        "arch": dev.arch,
+        "state": dev.state
+    }))
+    .into_response()
+}
+
 pub async fn device_auth_approve(
     State(state): State<AppState>,
     connect: Option<ConnectInfo<SocketAddr>>,
@@ -988,6 +1141,17 @@ pub async fn device_auth_approve(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
+    if !state
+        .rate_limiter
+        .check_and_record(&format!("device-auth-approve:{}", auth.user.id), 20, 300)
+        .await
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "rate_limited" })),
+        )
+            .into_response();
+    }
     let Ok(Some(dar)) = state.db.get_device_auth_by_user_code(&req.user_code).await else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "code_not_found"}))).into_response();
     };

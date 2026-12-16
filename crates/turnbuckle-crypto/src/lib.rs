@@ -335,6 +335,12 @@ pub fn verify_totp_code(secret_base32: &str, code: &str) -> bool {
     totp.check_current(code.trim()).unwrap_or(false)
 }
 
+pub fn current_totp_code(secret_base32: &str) -> Option<String> {
+    let secret = Secret::Encoded(secret_base32.to_string()).to_bytes().ok()?;
+    let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret, None, String::new()).ok()?;
+    totp.generate_current().ok()
+}
+
 /// Self-hosted ALTCHA-style SHA-256 Proof-of-Work challenge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AltchaChallenge {

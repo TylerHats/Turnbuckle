@@ -17,7 +17,7 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
 
   const [publicUrl, setPublicUrl] = useState(window.location.origin);
   const [behindProxy, setBehindProxy] = useState(false);
-  const [trustedProxies, setTrustedProxies] = useState('127.0.0.1/32, ::1/128, 172.16.0.0/12');
+  const [trustedProxies, setTrustedProxies] = useState('127.0.0.1/32, ::1/128');
   const [proxyTest, setProxyTest] = useState<{ all_ok: boolean; checks: { name: string; ok: boolean; detail: string }[] } | null>(null);
 
   const [relay, setRelay] = useState<RelayNetworkConfig>({
@@ -252,6 +252,9 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
               <div>
                 <label className="block text-sm font-medium mb-1">Trusted Proxy CIDRs (comma-separated)</label>
                 <input className="tb-input" value={trustedProxies} onChange={(e) => setTrustedProxies(e.target.value)} />
+                <p className="text-xs opacity-70 mt-1">
+                  Add only your reverse proxy source address. The self-test prints the socket peer address (in Docker bridge mode this is the bridge gateway, not 127.0.0.1).
+                </p>
               </div>
             )}
             <button onClick={runProxySelfTest} disabled={busy} className="px-4 py-2 rounded-lg tb-btn-primary text-sm font-medium">

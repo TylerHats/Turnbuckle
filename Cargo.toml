@@ -62,7 +62,7 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 
 # Auth & Mail & Archive
 webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation"] }
-openidconnect = { version = "3.5", default-features = false, features = ["reqwest"] }
+jsonwebtoken = "9.3"
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 flate2 = "1.0"
 tar = "0.4"

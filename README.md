@@ -74,7 +74,16 @@ curl -fsSLO https://raw.githubusercontent.com/TylerHats/Turnbuckle/main/docker-c
 docker compose up -d
 ```
 
-Point your reverse proxy (Nginx, Caddy, or Traefik) to `127.0.0.1:8080` and visit your HTTPS URL to run the interactive **OOBE Setup Wizard**.
+`docker-compose.yml` pulls the published `tylerhats/turnbuckle:latest` image. From a git checkout, build that tag first before starting Compose:
+
+```bash
+docker build -t tylerhats/turnbuckle:latest .
+docker compose up -d
+```
+
+Point your reverse proxy (Nginx, Caddy, or Traefik) to `127.0.0.1:8080` and visit your HTTPS URL to run the interactive **OOBE Setup Wizard**. `X-Forwarded-*` headers are honored only when the TCP peer is listed in `trusted_proxies` (in Docker bridge mode that peer is the bridge gateway such as `172.17.0.1`, not `127.0.0.1`; the setup self-test prints the detected peer address).
+
+The control plane requires Rust 1.85+ and OpenSSL development headers (`pkg-config`, `libssl-dev`); `install.sh` installs missing build dependencies automatically.
 
 ### Option 2: Bare-Metal Debian / Ubuntu (`systemd`)
 
@@ -124,12 +133,13 @@ Turnbuckle ships a white-label web control plane paired with native Windows, Lin
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `TURNBUCKLE_BIND` | `0.0.0.0` (`127.0.0.1` in `install.sh`) | Bind address for HTTP/WS server. |
+| `TURNBUCKLE_BIND` | `0.0.0.0` (`127.0.0.1` in `install.sh`, `0.0.0.0` in the container) | Bind address for HTTP/WS server. Keep the first-run setup port behind localhost or a private network until OOBE is complete. |
 | `TURNBUCKLE_PORT` | `8080` | Control plane HTTP + `/ws/agent` + `/ws/relay` port. |
 | `DATABASE_URL` | `sqlite://<DATA_DIR>/turnbuckle.db` | Database connection URL (`sqlite://...` WAL mode or `postgres://...`). |
 | `TURNBUCKLE_DATA_DIR` | `./data` (`/app/data` in Docker) | Persistent database, `.vault-key.json`, encrypted backups, and agent slots. |
 | `TURNBUCKLE_BRANDING_DIR` | `./branding` | Brand logo, favicons, and generated Light/Dark tray icons. |
 | `TURNBUCKLE_MASTER_KEY` / `TURNBUCKLE_MASTER_KEY_FILE` | Auto-generated `0600` `.vault-key.json` | 32-byte master key for HKDF subkeys, AES-256-GCM secret vault, and backup encryption. |
+| `TURNBUCKLE_METRICS_TOKEN` | *(optional)* | Bearer token allowing remote Prometheus scrapes of `/metrics` (loopback `127.0.0.1`/`::1` allowed by default). |
 
 ---
 

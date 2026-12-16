@@ -31,11 +31,26 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tray-icon = { version = "0.21", default-features = false }
+objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "NSApplication",
     "NSRunningApplication",
     "NSResponder",
+    "NSStatusBar",
+    "NSStatusItem",
+    "NSStatusBarButton",
+    "NSButton",
+    "NSControl",
+    "NSMenu",
+    "NSMenuItem",
+    "NSImage",
 ] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSThread"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSThread",
+    "NSString",
+    "NSData",
+    "NSGeometry",
+    "NSObject",
+] }

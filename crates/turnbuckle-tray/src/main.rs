@@ -762,11 +762,13 @@ mod windows_tray {
 #[cfg(target_os = "macos")]
 mod macos_tray {
     use super::*;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-    use objc2_foundation::MainThreadMarker;
-    use std::collections::HashMap;
-    use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
-    use tray_icon::{Icon, TrayIconBuilder};
+    use objc2::rc::Retained;
+    use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem, NSStatusBar,
+    };
+    use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSSize, NSString};
+    use std::cell::RefCell;
 
     #[derive(Clone)]
     enum TrayAction {
@@ -779,18 +781,103 @@ mod macos_tray {
         Quit,
     }
 
-    fn load_macos_icon(state_dir: &PathBuf) -> Icon {
-        let custom_path = state_dir.join("branding").join("tray-light.png");
-        let bytes = std::fs::read(&custom_path).unwrap_or_else(|_| DEFAULT_TRAY_LIGHT_PNG.to_vec());
-        if let Ok(img) = image::load_from_memory(&bytes) {
-            let rgba = img
-                .resize_exact(36, 36, image::imageops::FilterType::Lanczos3)
-                .to_rgba8();
-            if let Ok(icon) = Icon::from_rgba(rgba.into_raw(), 36, 36) {
-                return icon;
+    struct HandlerIvars {
+        actions: RefCell<Vec<TrayAction>>,
+        state_dir: PathBuf,
+        rt_handle: tokio::runtime::Handle,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[ivars = HandlerIvars]
+        struct TrayMenuHandler;
+
+        unsafe impl NSObjectProtocol for TrayMenuHandler {}
+
+        impl TrayMenuHandler {
+            #[unsafe(method(onAction:))]
+            fn on_action(&self, sender: &NSMenuItem) {
+                let tag = sender.tag();
+                if tag < 0 {
+                    return;
+                }
+                let act = self.ivars().actions.borrow().get(tag as usize).cloned();
+                let Some(act) = act else {
+                    return;
+                };
+                let sd = self.ivars().state_dir.clone();
+                let rt = self.ivars().rt_handle.clone();
+                match act {
+                    TrayAction::Connect => {
+                        rt.spawn(async move { let _ = send_ipc(&sd, AgentIpcRequest::Connect).await; });
+                    }
+                    TrayAction::Disconnect => {
+                        rt.spawn(async move { let _ = send_ipc(&sd, AgentIpcRequest::Disconnect).await; });
+                    }
+                    TrayAction::StartLogin => {
+                        rt.spawn(async move {
+                            let _ = send_ipc(&sd, AgentIpcRequest::StartLogin { tenant_slug: None }).await;
+                        });
+                    }
+                    TrayAction::SwitchTenant(tid) => {
+                        rt.spawn(async move {
+                            let _ = send_ipc(&sd, AgentIpcRequest::SwitchTenant { tenant_id: tid }).await;
+                        });
+                    }
+                    TrayAction::SelectExitNode(eid) => {
+                        rt.spawn(async move {
+                            let _ = send_ipc(&sd, AgentIpcRequest::SelectExitNode { device_id: eid }).await;
+                        });
+                    }
+                    TrayAction::OpenPortal(url) => open_url_in_browser(&url),
+                    TrayAction::Quit => std::process::exit(0),
+                }
             }
         }
-        Icon::from_rgba(vec![0, 0, 0, 255], 1, 1).expect("fallback 1x1 icon")
+    );
+
+    impl TrayMenuHandler {
+        fn new(
+            mtm: MainThreadMarker,
+            actions: Vec<TrayAction>,
+            state_dir: PathBuf,
+            rt_handle: tokio::runtime::Handle,
+        ) -> Retained<Self> {
+            let this = mtm.alloc::<Self>().set_ivars(HandlerIvars {
+                actions: RefCell::new(actions),
+                state_dir,
+                rt_handle,
+            });
+            unsafe { msg_send![super(this), init] }
+        }
+    }
+
+    fn make_item(
+        mtm: MainThreadMarker,
+        title: &str,
+        enabled: bool,
+        handler: Option<&TrayMenuHandler>,
+        actions: &mut Vec<TrayAction>,
+        act: Option<TrayAction>,
+    ) -> Retained<NSMenuItem> {
+        let ns_title = NSString::from_str(title);
+        let empty = NSString::from_str("");
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                mtm.alloc(),
+                &ns_title,
+                if act.is_some() { Some(sel!(onAction:)) } else { None },
+                &empty,
+            )
+        };
+        item.setEnabled(enabled);
+        if let (Some(h), Some(a)) = (handler, act) {
+            let tag = actions.len() as isize;
+            actions.push(a);
+            item.setTag(tag);
+            unsafe { item.setTarget(Some(h)) };
+        }
+        item
     }
 
     pub fn run(state_dir: PathBuf, rt: tokio::runtime::Runtime) {
@@ -815,141 +902,72 @@ mod macos_tray {
             .map(|s| format!("{} — {}", s.branding.app_name, format_status_label(s)))
             .unwrap_or_else(|| "Turnbuckle — Waiting for Agent".to_string());
 
-        let menu = Menu::new();
-        let mut actions: HashMap<MenuId, TrayAction> = HashMap::new();
+        let status_bar = NSStatusBar::systemStatusBar();
+        let status_item = status_bar.statusItemWithLength(-1.0); // NSVariableStatusItemLength
+        if let Some(btn) = status_item.button(mtm) {
+            let custom_path = state_dir.join("branding").join("tray-light.png");
+            let png_bytes = std::fs::read(&custom_path).unwrap_or_else(|_| DEFAULT_TRAY_LIGHT_PNG.to_vec());
+            let data = NSData::with_bytes(&png_bytes);
+            if let Some(img) = NSImage::initWithData(mtm.alloc(), &data) {
+                img.setSize(NSSize::new(18.0, 18.0));
+                img.setTemplate(true);
+                btn.setImage(Some(&img));
+            } else {
+                btn.setTitle(&NSString::from_str(&brand_name));
+            }
+            btn.setToolTip(Some(&NSString::from_str(&tooltip)));
+        }
+
+        let handler = TrayMenuHandler::new(mtm, Vec::new(), state_dir.clone(), rt.handle().clone());
+        let mut actions = Vec::new();
+        let menu = NSMenu::new(mtm);
 
         let status_lbl = snap
             .as_ref()
             .map(|s| format!("{}: {}", s.branding.app_name, format_status_label(s)))
             .unwrap_or_else(|| "Waiting for Turnbuckle Agent Daemon...".to_string());
-        let status_item = MenuItem::new(status_lbl, false, None);
-        let _ = menu.append(&status_item);
-        let _ = menu.append(&PredefinedMenuItem::separator());
+        menu.addItem(&make_item(mtm, &status_lbl, false, None, &mut actions, None));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
 
         if snap.as_ref().map(|s| s.tunnel_up).unwrap_or(false) {
-            let disc = MenuItem::new("Disconnect", true, None);
-            actions.insert(disc.id().clone(), TrayAction::Disconnect);
-            let _ = menu.append(&disc);
+            menu.addItem(&make_item(mtm, "Disconnect", true, Some(&handler), &mut actions, Some(TrayAction::Disconnect)));
         } else {
-            let conn = MenuItem::new("Connect", true, None);
-            actions.insert(conn.id().clone(), TrayAction::Connect);
-            let _ = menu.append(&conn);
+            menu.addItem(&make_item(mtm, "Connect", true, Some(&handler), &mut actions, Some(TrayAction::Connect)));
         }
-
-        let login = MenuItem::new("Sign In / Re-Authenticate", true, None);
-        actions.insert(login.id().clone(), TrayAction::StartLogin);
-        let _ = menu.append(&login);
+        menu.addItem(&make_item(mtm, "Sign In / Re-Authenticate", true, Some(&handler), &mut actions, Some(TrayAction::StartLogin)));
 
         if let Some(ref s) = snap {
             if !s.available_tenants.is_empty() {
-                let sub = Submenu::new("Switch Tenant", true);
+                let parent = make_item(mtm, "Switch Tenant", true, None, &mut actions, None);
+                let sub = NSMenu::new(mtm);
                 for t in &s.available_tenants {
-                    let lbl = if t.active {
-                        format!("● {}", t.tenant_name)
-                    } else {
-                        t.tenant_name.clone()
-                    };
-                    let item = MenuItem::new(lbl, true, None);
-                    actions.insert(item.id().clone(), TrayAction::SwitchTenant(t.tenant_id));
-                    let _ = sub.append(&item);
+                    let lbl = if t.active { format!("● {}", t.tenant_name) } else { t.tenant_name.clone() };
+                    sub.addItem(&make_item(mtm, &lbl, true, Some(&handler), &mut actions, Some(TrayAction::SwitchTenant(t.tenant_id))));
                 }
-                let _ = menu.append(&sub);
+                parent.setSubmenu(Some(&sub));
+                menu.addItem(&parent);
             }
             if !s.available_exit_nodes.is_empty() {
-                let sub = Submenu::new("Exit Node (Internet Redirect)", true);
-                let none_lbl = if s.selected_exit_node_id.is_none() {
-                    "● None (Direct Internet)"
-                } else {
-                    "None (Direct Internet)"
-                };
-                let none_item = MenuItem::new(none_lbl, true, None);
-                actions.insert(none_item.id().clone(), TrayAction::SelectExitNode(None));
-                let _ = sub.append(&none_item);
+                let parent = make_item(mtm, "Exit Node (Internet Redirect)", true, None, &mut actions, None);
+                let sub = NSMenu::new(mtm);
+                let none_lbl = if s.selected_exit_node_id.is_none() { "● None (Direct Internet)" } else { "None (Direct Internet)" };
+                sub.addItem(&make_item(mtm, none_lbl, true, Some(&handler), &mut actions, Some(TrayAction::SelectExitNode(None))));
                 for ex in &s.available_exit_nodes {
-                    let sel = s.selected_exit_node_id == Some(ex.device_id);
-                    let lbl = if sel {
-                        format!("● {}", ex.name)
-                    } else {
-                        ex.name.clone()
-                    };
-                    let item = MenuItem::new(lbl, true, None);
-                    actions.insert(
-                        item.id().clone(),
-                        TrayAction::SelectExitNode(Some(ex.device_id)),
-                    );
-                    let _ = sub.append(&item);
+                    let lbl = if s.selected_exit_node_id == Some(ex.device_id) { format!("● {}", ex.name) } else { ex.name.clone() };
+                    sub.addItem(&make_item(mtm, &lbl, true, Some(&handler), &mut actions, Some(TrayAction::SelectExitNode(Some(ex.device_id)))));
                 }
-                let _ = menu.append(&sub);
+                parent.setSubmenu(Some(&sub));
+                menu.addItem(&parent);
             }
-            let portal = MenuItem::new(format!("Open {brand_name} Portal"), true, None);
-            actions.insert(portal.id().clone(), TrayAction::OpenPortal(s.server_url.clone()));
-            let _ = menu.append(&portal);
+            let portal_lbl = format!("Open {brand_name} Portal");
+            menu.addItem(&make_item(mtm, &portal_lbl, true, Some(&handler), &mut actions, Some(TrayAction::OpenPortal(s.server_url.clone()))));
         }
 
-        let _ = menu.append(&PredefinedMenuItem::separator());
-        let quit = MenuItem::new("Quit Tray", true, None);
-        actions.insert(quit.id().clone(), TrayAction::Quit);
-        let _ = menu.append(&quit);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&make_item(mtm, "Quit Tray", true, Some(&handler), &mut actions, Some(TrayAction::Quit)));
 
-        let icon = load_macos_icon(&state_dir);
-        let _tray = match TrayIconBuilder::new()
-            .with_icon(icon)
-            .with_icon_as_template(true)
-            .with_menu(Box::new(menu))
-            .with_tooltip(&tooltip)
-            .build()
-        {
-            Ok(t) => t,
-            Err(e) => {
-                tracing::error!("Failed to initialize macOS NSStatusItem tray: {e}");
-                return;
-            }
-        };
-
-        let rt_handle = rt.handle().clone();
-        let sd = state_dir.clone();
-        std::thread::spawn(move || {
-            let rx = MenuEvent::receiver();
-            while let Ok(ev) = rx.recv() {
-                if let Some(act) = actions.get(&ev.id).cloned() {
-                    match act {
-                        TrayAction::Connect => {
-                            let s = sd.clone();
-                            rt_handle.spawn(async move {
-                                let _ = send_ipc(&s, AgentIpcRequest::Connect).await;
-                            });
-                        }
-                        TrayAction::Disconnect => {
-                            let s = sd.clone();
-                            rt_handle.spawn(async move {
-                                let _ = send_ipc(&s, AgentIpcRequest::Disconnect).await;
-                            });
-                        }
-                        TrayAction::StartLogin => {
-                            let s = sd.clone();
-                            rt_handle.spawn(async move {
-                                let _ = send_ipc(&s, AgentIpcRequest::StartLogin { tenant_slug: None }).await;
-                            });
-                        }
-                        TrayAction::SwitchTenant(tid) => {
-                            let s = sd.clone();
-                            rt_handle.spawn(async move {
-                                let _ = send_ipc(&s, AgentIpcRequest::SwitchTenant { tenant_id: tid }).await;
-                            });
-                        }
-                        TrayAction::SelectExitNode(eid) => {
-                            let s = sd.clone();
-                            rt_handle.spawn(async move {
-                                let _ = send_ipc(&s, AgentIpcRequest::SelectExitNode { device_id: eid }).await;
-                            });
-                        }
-                        TrayAction::OpenPortal(url) => open_url_in_browser(&url),
-                        TrayAction::Quit => std::process::exit(0),
-                    }
-                }
-            }
-        });
-
+        *handler.ivars().actions.borrow_mut() = actions;
+        status_item.setMenu(Some(&menu));
         app.run();
     }
 }

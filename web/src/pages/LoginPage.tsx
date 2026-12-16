@@ -15,7 +15,13 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
   const [totpCode, setTotpCode] = useState('');
   const [needTotp, setNeedTotp] = useState(false);
   const [oidcProviders, setOidcProviders] = useState<{ id: string; name: string }[]>([]);
+  const [resetToken, setResetToken] = useState(() =>
+    window.location.pathname.startsWith('/reset-password')
+      ? new URLSearchParams(window.location.search).get('token')
+      : null
+  );
   const [resetMode, setResetMode] = useState(false);
+  const [newPassword, setNewPassword] = useState('');
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -68,6 +74,24 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
     }
   }
 
+  async function handlePasswordResetConfirm(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setStatusMsg(null);
+    try {
+      await apiFetch('/auth/password-reset/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ token: resetToken, new_password: newPassword })
+      });
+      window.history.replaceState({}, '', '/');
+      setResetToken(null);
+      setNewPassword('');
+      setStatusMsg('Password updated. Sign in with your new password.');
+    } catch (err: any) {
+      setError(err.message);
+    }
+  }
+
   async function handlePasswordReset(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
@@ -95,7 +119,18 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
         {error && <div className="mb-4 p-3 rounded-lg bg-red-500/15 border border-red-500/40 text-red-400 text-xs">{error}</div>}
         {statusMsg && <div className="mb-4 p-3 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 text-xs">{statusMsg}</div>}
 
-        {!resetMode ? (
+        {resetToken ? (
+          <form onSubmit={handlePasswordResetConfirm} className="space-y-4">
+            <p className="text-sm opacity-80">Choose a new password for this account. Any active sessions will be signed out.</p>
+            <div>
+              <label className="block text-xs font-medium mb-1">New Password</label>
+              <input className="tb-input" type="password" required minLength={8} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+            </div>
+            <button type="submit" className="w-full py-2.5 rounded-lg tb-btn-primary font-semibold text-sm">
+              Update Password
+            </button>
+          </form>
+        ) : !resetMode ? (
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
               <label className="block text-xs font-medium mb-1">Email</label>

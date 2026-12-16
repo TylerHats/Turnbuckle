@@ -10,7 +10,16 @@ Multi-architecture images (`linux/amd64` + `linux/arm64`) are published at:
 docker compose up -d
 ```
 
+Compose pulls `tylerhats/turnbuckle:latest`. From a checkout of this repository, build that tag first:
+
+```bash
+docker build -t tylerhats/turnbuckle:latest .
+docker compose up -d
+```
+
 Then point your reverse proxy (Nginx, Caddy, Traefik) to `127.0.0.1:8080` and open your configured HTTPS URL to complete the OOBE setup wizard (including live Reverse Proxy & STUN/STUNS/TURN/TURNS self-tests).
+
+Published port `127.0.0.1:8080` presents Docker's bridge gateway (e.g. `172.17.0.1`) rather than `127.0.0.1` as the socket peer inside the container. The setup wizard self-test prints that address — add only that gateway address to `trusted_proxies` rather than wide ranges such as `172.16.0.0/12`.
 
 ## Ports
 

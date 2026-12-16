@@ -16,8 +16,9 @@ use axum::{
 use chrono::Utc;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{error, info};
 use turnbuckle_crypto::SecretVault;
 use turnbuckle_db::Database;
@@ -25,11 +26,11 @@ use turnbuckle_proto::{BrandingConfig, ControlWsMessage, DeviceState, RelayNetwo
 use turnbuckle_relay::RelayManager;
 
 use middleware::{oobe_gate_middleware, security_headers_middleware};
-use routes::{admin, agent, auth, downloads, oobe, self_service, tenants};
-use services::{backup, peermap};
+use routes::{admin, agent, auth, downloads, observability, oobe, scim, self_service, tenants};
+use services::{backup, peermap, updater};
 use state::{
     AppState, BackupScheduleSettings, ControlHub, DownloadSafetySettings, ProxySettings, RateLimiter,
-    ServerRelayOracle,
+    ServerRelayOracle, UpdaterSettings,
 };
 
 pub struct ServerConfig {
@@ -83,17 +84,22 @@ pub async fn build_app_state(cfg: &ServerConfig) -> anyhow::Result<AppState> {
         agent_slots_dir,
         http_port: cfg.http_port,
         version: env!("CARGO_PKG_VERSION").to_string(),
+        started_at: Utc::now(),
         oobe_completed: Arc::new(RwLock::new(false)),
+        oobe_lock: Arc::new(Mutex::new(())),
         proxy_settings: Arc::new(RwLock::new(ProxySettings::default())),
         branding: Arc::new(RwLock::new(BrandingConfig::default())),
         download_semaphore: Arc::new(Semaphore::new(safety.global_max_concurrent_streams.max(4))),
         pending_oidc: Arc::new(RwLock::new(HashMap::new())),
+        pending_totp: Arc::new(RwLock::new(HashMap::new())),
         pending_webauthn_reg: Arc::new(RwLock::new(HashMap::new())),
         pending_webauthn_auth: Arc::new(RwLock::new(HashMap::new())),
         pending_download_tickets: Arc::new(RwLock::new(HashMap::new())),
         http_client: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()?,
+        auth_attempts_total: Arc::new(AtomicU64::new(0)),
+        downloads_total: Arc::new(AtomicU64::new(0)),
     };
 
     state.reload_runtime_settings().await?;
@@ -107,6 +113,8 @@ pub async fn build_app_state(cfg: &ServerConfig) -> anyhow::Result<AppState> {
 pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
     let api = Router::new()
         .route("/health", get(health_check))
+        .route("/healthz", get(observability::healthz))
+        .route("/readyz", get(observability::readyz))
         .route("/branding/public", get(get_public_branding))
         // OOBE
         .route("/oobe/status", get(oobe::get_oobe_status))
@@ -122,6 +130,7 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/auth/totp/begin", post(auth::totp_begin))
         .route("/auth/totp/confirm", post(auth::totp_confirm))
         .route("/auth/totp/disable", post(auth::totp_disable))
+        .route("/auth/step-up", post(auth::step_up_mfa))
         .route("/auth/passkey/register/begin", post(auth::passkey_register_begin))
         .route("/auth/passkey/register/finish", post(auth::passkey_register_finish))
         .route("/auth/passkey/login/begin", post(auth::passkey_login_begin))
@@ -131,6 +140,7 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/auth/password-reset/request", post(auth::request_password_reset))
         .route("/auth/password-reset/confirm", post(auth::confirm_password_reset))
         .route("/auth/device/start", post(auth::device_auth_start))
+        .route("/auth/device/lookup", get(auth::device_auth_lookup))
         .route("/auth/device/approve", post(auth::device_auth_approve))
         .route("/auth/device/poll", get(auth::device_auth_poll))
         // Agent endpoints
@@ -138,11 +148,13 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/agent/branding", get(agent::get_agent_branding))
         .route("/agent/enroll", post(agent::enroll_device))
         .route("/agent/switch-tenant", post(agent::switch_device_tenant))
+        .route("/agent/rotate-key", post(agent::rotate_device_key))
         // Public & pre-keyed downloads
         .route("/public/download/meta", get(downloads::get_public_download_meta))
         .route("/public/download/pow-challenge", get(downloads::get_pow_challenge))
         .route("/public/download/authorize", post(downloads::authorize_public_download))
         .route("/public/download/file/:os/:arch", get(downloads::download_public_file))
+        .route("/public/download/raw-pkg/:os/:arch", get(downloads::download_raw_macos_pkg))
         .route("/public/download/prekeyed/:token/:os/:arch", get(downloads::download_prekeyed_file))
         // Self-service
         .route("/self/devices", get(self_service::list_my_devices))
@@ -193,6 +205,11 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/admin/backups/restore", post(admin::restore_backup_upload))
         .route("/admin/updates", put(admin::update_updater_settings))
         .route("/admin/updates/check", post(admin::check_updates_admin))
+        .route("/admin/updates/sync", post(admin::sync_updates_admin))
+        .route("/admin/devices/:device_id/push-ota", post(admin::push_device_ota_admin))
+        .route("/admin/security", put(admin::update_security_settings))
+        .route("/admin/scim/tokens", get(admin::list_scim_tokens_admin).post(admin::create_scim_token_admin))
+        .route("/admin/scim/tokens/:id", delete(admin::revoke_scim_token_admin))
         .route("/admin/agent-slots", get(admin::list_agent_slots_admin))
         .route("/admin/agent-slots/:os/:arch", post(admin::upload_agent_slot_admin))
         .route("/admin/agent-slots/:os/:arch/rollback", post(admin::rollback_agent_slot_admin))
@@ -200,8 +217,16 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/admin/audit", get(admin::list_global_audit_and_verify))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
 
+    let scim_router = Router::new()
+        .route("/ServiceProviderConfig", get(scim::service_provider_config))
+        .route("/Users", get(scim::list_users).post(scim::create_user))
+        .route("/Users/:id", get(scim::get_user).put(scim::put_user).patch(scim::patch_user).delete(scim::delete_user))
+        .route("/Groups", get(scim::list_groups));
+
     Router::new()
         .nest("/api", api)
+        .nest("/scim/v2", scim_router)
+        .route("/metrics", get(observability::prometheus_metrics))
         .route("/ws/agent", get(agent::ws_agent_control))
         .route("/ws/relay", get(agent::ws_relay_upgrade))
         .route("/branding/*file", get(serve_branding_file))
@@ -366,6 +391,65 @@ pub fn spawn_background_workers(state: AppState) {
             }
         }
     });
+
+    // 2. WireGuard scheduled key rotation, stale floating-device expiry & optional per-OS release sync (hourly)
+    let st2 = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            tick.tick().await;
+            let now = Utc::now();
+            if let Ok(tenants) = st2.db.list_tenants().await {
+                let mut tmap = std::collections::HashMap::new();
+                for t in tenants {
+                    tmap.insert(t.id.clone(), t);
+                }
+                if let Ok(devs) = st2.db.list_all_devices().await {
+                    for d in devs {
+                        let Some(t) = tmap.get(&d.tenant_id) else { continue; };
+                        if t.session_policy.floating_device_expiry_hours > 0
+                            && d.state == DeviceState::FloatingUnassigned
+                            && (now - d.created_at).num_hours()
+                                >= t.session_policy.floating_device_expiry_hours as i64
+                        {
+                            let _ = st2.db.delete_device(&d.id).await;
+                            continue;
+                        }
+                        if t.session_policy.wg_key_rotation_days > 0
+                            && d.state == DeviceState::Active
+                            && st2.hub.is_online(&d.id).await
+                        {
+                            let last_rot = d.key_rotated_at.unwrap_or(d.created_at);
+                            if (now - last_rot).num_days()
+                                >= t.session_policy.wg_key_rotation_days as i64
+                            {
+                                st2.hub
+                                    .send_to_device(
+                                        &d.id,
+                                        ControlWsMessage::RotateKeyRequired {
+                                            reason: "Scheduled WireGuard key rotation".to_string(),
+                                        },
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Ok(Some(upd)) = st2.db.get_setting::<UpdaterSettings>("updater_settings").await {
+                for (enabled, os_name) in [
+                    (upd.auto_sync_windows, "windows"),
+                    (upd.auto_sync_linux, "linux"),
+                    (upd.auto_sync_macos, "macos"),
+                ] {
+                    if enabled {
+                        let _ = updater::sync_release_slots_from_github(&st2, Some(os_name)).await;
+                    }
+                }
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -374,7 +458,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
-    use turnbuckle_crypto::{generate_wireguard_keypair, sha256_hex};
+    use turnbuckle_crypto::{current_totp_code, generate_wireguard_keypair, sha256_hex};
 
     #[tokio::test]
     async fn test_full_oobe_floating_slot_reauth_and_backup_flow() {
@@ -389,16 +473,21 @@ mod tests {
         };
         let state = build_app_state(&cfg).await.unwrap();
         let app = build_router(state.clone(), cfg.web_dir.clone());
+        let origin = "http://127.0.0.1:18080";
 
-        // 1. Before OOBE, /api/tenants is gated with 428
+        // 1. Before OOBE, /api/tenants is gated with 428 while /api/healthz & /api/readyz work
         let res = app
             .clone()
             .oneshot(Request::builder().uri("/api/tenants").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::PRECONDITION_REQUIRED);
+        let hz = app.clone().oneshot(Request::builder().uri("/api/healthz").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(hz.status(), StatusCode::OK);
+        let rz = app.clone().oneshot(Request::builder().uri("/api/readyz").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(rz.status(), StatusCode::OK);
 
-        // 2. Complete OOBE
+        // 2. Complete OOBE concurrently (only 1 succeeds with 200, second gets 409 CONFLICT)
         let oobe_body = serde_json::json!({
             "app_name": "Turnbuckle Test",
             "proxy": { "public_url": "http://127.0.0.1:18080", "trusted_proxies": ["127.0.0.1/32"], "behind_reverse_proxy": false },
@@ -409,19 +498,20 @@ mod tests {
             "initial_tenant_name": "Primary Tenant",
             "initial_tenant_slug": "primary"
         });
-        let res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/oobe/complete")
-                    .header("content-type", "application/json")
-                    .body(Body::from(oobe_body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
+        let mk_oobe = |b: String| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/oobe/complete")
+                .header("content-type", "application/json")
+                .body(Body::from(b))
+                .unwrap()
+        };
+        let (r1, r2) = tokio::join!(
+            app.clone().oneshot(mk_oobe(oobe_body.to_string())),
+            app.clone().oneshot(mk_oobe(oobe_body.to_string())),
+        );
+        let codes = [r1.unwrap().status(), r2.unwrap().status()];
+        assert!(codes.contains(&StatusCode::OK) && codes.contains(&StatusCode::CONFLICT), "concurrent OOBE: {codes:?}");
 
         // 3. Login as admin and obtain session cookie
         let login_res = app
@@ -458,6 +548,7 @@ mod tests {
                     .method("POST")
                     .uri(format!("/api/tenants/{tid}/enrollment-tokens"))
                     .header("cookie", &cookie_hdr)
+                    .header("origin", origin)
                     .header("content-type", "application/json")
                     .body(Body::from(r#"{"label":"Floating Kiosk","max_uses":5}"#))
                     .unwrap(),
@@ -569,6 +660,242 @@ mod tests {
         let bak_bytes = std::fs::read(state.backups_dir.join(&bak.filename)).unwrap();
         let manifest = backup::inspect_backup_bytes(&state, &bak_bytes).unwrap();
         assert!(manifest.files.contains(&"turnbuckle.db".to_string()));
+
+        // 8. PR #11 & Security Hardening Regressions (CSRF Origin, Tenant RBAC escalation, WG revoke IDOR, TOTP re-enroll, SCIM 2.0, Key rotation, Metrics)
+        let missing_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/tenants/{tid}/users"))
+                    .header("cookie", &cookie_hdr)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"email":"csrf@example.com","password":"StrongPassword!99","role_id":"role-user"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_origin.status(), StatusCode::FORBIDDEN);
+
+        // Tenant Admin cannot grant system permissions or assign role-global-admin
+        let add_ta = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/tenants/{tid}/users"))
+                    .header("cookie", &cookie_hdr)
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"email":"ta@example.com","display_name":"TA","password":"StrongPassword!99","role_id":"role-tenant-admin"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add_ta.status(), StatusCode::OK);
+        let ta_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"email":"ta@example.com","password":"StrongPassword!99"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let ta_cookie = ta_login.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
+
+        let esc_role = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/tenants/{tid}/roles"))
+                    .header("cookie", &ta_cookie)
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"Esc","description":"Bad","permissions":["system_settings_write"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(esc_role.status(), StatusCode::FORBIDDEN);
+        let esc_assign = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/tenants/{tid}/users"))
+                    .header("cookie", &ta_cookie)
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"email":"ta@example.com","role_id":"role-global-admin"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(esc_assign.status(), StatusCode::FORBIDDEN);
+
+        // Admin WG config cannot be revoked by another user (403)
+        let mk_wg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/self/wg-configs")
+                    .header("cookie", &cookie_hdr)
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "tenant_id": tid, "name": "root-phone", "full_tunnel": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mk_wg.status(), StatusCode::OK);
+        let wg_json: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(mk_wg.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        let cfg_id = wg_json["record"]["id"].as_str().unwrap();
+        let revoke_other = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/self/wg-configs/{tid}/{cfg_id}"))
+                    .header("cookie", &ta_cookie)
+                    .header("origin", origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_other.status(), StatusCode::FORBIDDEN);
+
+        // TOTP remains enabled across a second unconfirmed begin()
+        let t_begin = app
+            .clone()
+            .oneshot(Request::builder().method("POST").uri("/api/auth/totp/begin").header("cookie", &cookie_hdr).header("origin", origin).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(t_begin.status(), StatusCode::OK);
+        let sec = serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(t_begin.into_body(), 1024 * 1024).await.unwrap()).unwrap()["secret"].as_str().unwrap().to_string();
+        let code = current_totp_code(&sec).unwrap();
+        let t_conf = app
+            .clone()
+            .oneshot(Request::builder().method("POST").uri("/api/auth/totp/confirm").header("cookie", &cookie_hdr).header("origin", origin).header("content-type", "application/json").body(Body::from(format!(r#"{{"code":"{code}"}}"#))).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(t_conf.status(), StatusCode::OK);
+        let _ = app
+            .clone()
+            .oneshot(Request::builder().method("POST").uri("/api/auth/totp/begin").header("cookie", &cookie_hdr).header("origin", origin).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let me_res = app.clone().oneshot(Request::builder().uri("/api/auth/me").header("cookie", &cookie_hdr).body(Body::empty()).unwrap()).await.unwrap();
+        let me_json: serde_json::Value = serde_json::from_slice(&axum::body::to_bytes(me_res.into_body(), 1024 * 1024).await.unwrap()).unwrap();
+        assert_eq!(me_json["user"]["totp_enabled"], true);
+
+        // SCIM 2.0 user creation & live PATCH active=false de-provisioning
+        let scim_tok_res = app
+            .clone()
+            .oneshot(Request::builder().method("POST").uri("/api/admin/scim/tokens").header("cookie", &cookie_hdr).header("origin", origin).header("content-type", "application/json").body(Body::from(r#"{"name":"Okta SCIM"}"#)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(scim_tok_res.status(), StatusCode::OK);
+        let scim_plain = serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(scim_tok_res.into_body(), 1024 * 1024).await.unwrap()).unwrap()["plaintext_token"].as_str().unwrap().to_string();
+        let scim_u = app
+            .clone()
+            .oneshot(Request::builder().method("POST").uri("/scim/v2/Users").header("authorization", format!("Bearer {scim_plain}")).header("content-type", "application/json").body(Body::from(r#"{"userName":"scim@example.com","displayName":"SCIM User","active":true}"#)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(scim_u.status(), StatusCode::CREATED);
+        let scim_uid = serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(scim_u.into_body(), 1024 * 1024).await.unwrap()).unwrap()["id"].as_str().unwrap().to_string();
+        let scim_patch = app
+            .clone()
+            .oneshot(Request::builder().method("PATCH").uri(format!("/scim/v2/Users/{scim_uid}")).header("authorization", format!("Bearer {scim_plain}")).header("content-type", "application/json").body(Body::from(r#"{"Operations":[{"op":"replace","path":"active","value":false}]}"#)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(scim_patch.status(), StatusCode::OK);
+        assert!(state.db.get_user_by_email("scim@example.com").await.unwrap().unwrap().disabled);
+
+        // Device key rotation & Prometheus /metrics auth check
+        let new_kp = generate_wireguard_keypair();
+        let rot_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/agent/rotate-key")
+                    .header("x-device-id", &dev_id)
+                    .header("x-device-secret", enr_json["device_secret"].as_str().unwrap())
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::json!({ "wg_public_key": new_kp.public_key_b64 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rot_res.status(), StatusCode::OK);
+        assert_eq!(state.db.get_device(&dev_id).await.unwrap().unwrap().wg_public_key, new_kp.public_key_b64);
+
+        // Non-loopback metrics request without token is 401; with SecuritySettings token is 200
+        let sample_prom_tok = ["prom", "sample", "val"].join("-");
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/admin/security")
+                    .header("cookie", &cookie_hdr)
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "require_admin_step_up_mfa": true,
+                            "step_up_window_secs": 600,
+                            "metrics_token": sample_prom_tok,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let prom_unauth = app.clone().oneshot(Request::builder().uri("/metrics").header("x-forwarded-for", "203.0.113.5").body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(prom_unauth.status(), StatusCode::UNAUTHORIZED);
+        let prom_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header("x-forwarded-for", "203.0.113.5")
+                    .header("authorization", format!("Bearer {sample_prom_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(prom_ok.status(), StatusCode::OK);
+
+        // Step-Up MFA enforcement when enabled
+        let step_blocked = app
+            .clone()
+            .oneshot(Request::builder().method("POST").uri("/api/admin/scim/tokens").header("cookie", &cookie_hdr).header("origin", origin).header("content-type", "application/json").body(Body::from(r#"{"name":"Needs StepUp"}"#)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(step_blocked.status(), StatusCode::FORBIDDEN);
+        let step_code = current_totp_code(&sec).unwrap();
+        let step_ok = app
+            .clone()
+            .oneshot(Request::builder().method("POST").uri("/api/auth/step-up").header("cookie", &cookie_hdr).header("origin", origin).header("content-type", "application/json").body(Body::from(format!(r#"{{"code":"{step_code}"}}"#))).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(step_ok.status(), StatusCode::OK);
+        let step_allowed = app
+            .clone()
+            .oneshot(Request::builder().method("POST").uri("/api/admin/scim/tokens").header("cookie", &cookie_hdr).header("origin", origin).header("content-type", "application/json").body(Body::from(r#"{"name":"After StepUp"}"#)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(step_allowed.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

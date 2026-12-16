@@ -35,6 +35,10 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
   const [smtpTestRcpt, setSmtpTestRcpt] = useState('');
   const [signTestRes, setSignTestRes] = useState<any>(null);
   const [updateCheckRes, setUpdateCheckRes] = useState<any>(null);
+  const [syncResults, setSyncResults] = useState<any[]>([]);
+  const [scimTokens, setScimTokens] = useState<any[]>([]);
+  const [scimTokName, setScimTokName] = useState('IdP SCIM');
+  const [newScimToken, setNewScimToken] = useState<string | null>(null);
 
   const [oidcName, setOidcName] = useState('Authentik SSO');
   const [oidcIssuer, setOidcIssuer] = useState('');
@@ -47,13 +51,14 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
   const [oidcRequireVerifiedEmail, setOidcRequireVerifiedEmail] = useState(true);
 
   async function loadAll() {
-    const [ov, tn, br, bk, sl, oi, au] = await Promise.all([
+    const [ov, tn, br, bk, sl, oi, sc, au] = await Promise.all([
       apiFetch<any>('/admin/overview'),
       apiFetch<TenantRecord[]>('/tenants'),
       apiFetch<any[]>('/admin/bridges'),
       apiFetch<any[]>('/admin/backups'),
       apiFetch<any[]>('/admin/agent-slots'),
       apiFetch<any[]>('/admin/oidc'),
+      apiFetch<any[]>('/admin/scim/tokens').catch(() => []),
       apiFetch<any>('/admin/audit')
     ]);
     setOverview(ov);
@@ -62,6 +67,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
     setBackups(bk);
     setSlots(sl);
     setOidcs(oi);
+    setScimTokens(sc);
     setAuditResp(au);
     if (tn.length >= 2 && !bridgeSrc) {
       setBridgeSrc(tn[0].id);
@@ -411,8 +417,41 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
               <option value="stable">Stable (GitHub Releases + Release Notes)</option>
               <option value="alpha">Alpha (Latest main branch commit)</option>
             </select>
-            <button onClick={async () => { await apiFetch('/admin/updates', { method: 'PUT', body: JSON.stringify(overview.updater) }); setMsg('Update channel saved.'); }} className="px-3 py-2 rounded-lg border border-sky-500/40 text-xs">Save Channel</button>
+            <button onClick={async () => { await apiFetch('/admin/updates', { method: 'PUT', body: JSON.stringify(overview.updater) }); setMsg('Update preferences saved.'); }} className="px-3 py-2 rounded-lg border border-sky-500/40 text-xs">Save Update Policy</button>
             <button onClick={async () => { setUpdateCheckRes(await apiFetch('/admin/updates/check', { method: 'POST', body: JSON.stringify({ channel: overview.updater.channel }) })); }} className="px-4 py-2 rounded-lg tb-btn-primary text-xs font-medium">Check GitHub Updates</button>
+          </div>
+          <div className="p-3 rounded-xl border border-slate-500/20 space-y-2 text-xs">
+            <div className="font-semibold">Per-OS GitHub Release Auto-Sync vs Manual Sync</div>
+            <p className="opacity-75">macOS release builds can lag Windows/Linux runners. Enable automatic sync per OS or trigger manual sync; missing assets preserve the existing OS slot cleanly.</p>
+            <div className="flex flex-wrap gap-4 pt-1">
+              <label className="flex items-center gap-1.5"><input type="checkbox" checked={!!updater.auto_sync_windows} onChange={(e) => setOverview({ ...overview, updater: { ...updater, auto_sync_windows: e.target.checked } })} /> Auto-sync Windows</label>
+              <label className="flex items-center gap-1.5"><input type="checkbox" checked={!!updater.auto_sync_linux} onChange={(e) => setOverview({ ...overview, updater: { ...updater, auto_sync_linux: e.target.checked } })} /> Auto-sync Linux</label>
+              <label className="flex items-center gap-1.5"><input type="checkbox" checked={!!updater.auto_sync_macos} onChange={(e) => setOverview({ ...overview, updater: { ...updater, auto_sync_macos: e.target.checked } })} /> Auto-sync macOS</label>
+              <label className="flex items-center gap-1.5"><input type="checkbox" checked={!!updater.auto_push_mandatory_ota} onChange={(e) => setOverview({ ...overview, updater: { ...updater, auto_push_mandatory_ota: e.target.checked } })} /> Mandatory OTA push</label>
+            </div>
+            <div className="flex flex-wrap gap-2 pt-1">
+              {(['all', 'windows', 'linux', 'macos'] as const).map((osKey) => (
+                <button
+                  key={osKey}
+                  type="button"
+                  onClick={async () => {
+                    const r = await apiFetch<{ results: any[] }>('/admin/updates/sync', { method: 'POST', body: JSON.stringify({ os: osKey }) });
+                    setSyncResults(r.results || []);
+                    loadAll();
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-sky-500/40 hover:bg-sky-500/10 capitalize"
+                >
+                  Sync {osKey === 'all' ? 'All Slots' : osKey}
+                </button>
+              ))}
+            </div>
+            {syncResults.length > 0 && (
+              <div className="space-y-1 pt-2">
+                {syncResults.map((r, i) => (
+                  <div key={i} className="font-mono text-[11px] opacity-85">{r.os}/{r.arch} · {r.status} · v{r.version} — {r.detail}</div>
+                ))}
+              </div>
+            )}
           </div>
           {updateCheckRes && (
             <div className="p-4 rounded-xl border border-sky-500/30 text-xs space-y-1">
@@ -515,6 +554,61 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
               <button onClick={() => apiFetch(`/admin/oidc/${p.id}`, { method: 'DELETE' }).then(loadAll)} className="text-red-400">Delete</button>
             </div>
           ))}
+
+          <div className="pt-4 border-t border-slate-500/20 space-y-3">
+            <h4 className="font-semibold text-sm">SCIM 2.0 Provisioning & De-Provisioning (<code>/scim/v2</code>)</h4>
+            <div className="flex flex-wrap gap-2 items-center">
+              <input className="tb-input max-w-xs" placeholder="Token Label" value={scimTokName} onChange={(e) => setScimTokName(e.target.value)} />
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await apiFetch<{ plaintext_token: string }>('/admin/scim/tokens', { method: 'POST', body: JSON.stringify({ name: scimTokName }) });
+                  setNewScimToken(res.plaintext_token);
+                  loadAll();
+                }}
+                className="px-3 py-2 rounded-lg tb-btn-primary text-xs"
+              >
+                Create SCIM Token
+              </button>
+            </div>
+            {newScimToken && (
+              <div className="p-3 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-xs font-mono break-all">
+                New SCIM Bearer Token (shown once): {newScimToken}
+              </div>
+            )}
+            {scimTokens.map((t) => (
+              <div key={t.id} className="p-2.5 rounded-lg border border-slate-500/20 flex items-center justify-between text-xs">
+                <span><strong>{t.name}</strong> · {t.revoked_at ? 'Revoked' : 'Active'}</span>
+                {!t.revoked_at && (
+                  <button onClick={() => apiFetch(`/admin/scim/tokens/${t.id}`, { method: 'DELETE' }).then(loadAll)} className="text-red-400">Revoke</button>
+                )}
+              </div>
+            ))}
+          </div>
+
+          {overview.security && (
+            <div className="pt-4 border-t border-slate-500/20 space-y-3">
+              <h4 className="font-semibold text-sm">Admin Step-Up MFA & Prometheus <code>/metrics</code></h4>
+              <div className="flex flex-wrap gap-3 items-center text-xs">
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" checked={!!overview.security.require_admin_step_up_mfa} onChange={(e) => setOverview({ ...overview, security: { ...overview.security, require_admin_step_up_mfa: e.target.checked } })} />
+                  Require fresh Step-Up TOTP MFA for sensitive System Admin actions
+                </label>
+                <input className="tb-input max-w-xs" type="password" placeholder="Prometheus Bearer Token (optional)" value={overview.security.metrics_token || ''} onChange={(e) => setOverview({ ...overview, security: { ...overview.security, metrics_token: e.target.value } })} />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await apiFetch('/admin/security', { method: 'PUT', body: JSON.stringify(overview.security) });
+                    setMsg('Security policy updated.');
+                    loadAll();
+                  }}
+                  className="px-3 py-2 rounded-lg tb-btn-primary text-xs"
+                >
+                  Save Security Policy
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

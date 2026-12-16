@@ -70,6 +70,7 @@ pub struct PasskeyRecord {
     #[serde(skip_serializing)]
     pub passkey_json: String,
     pub label: String,
+    pub sign_count: i64,
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
 }
@@ -78,8 +79,11 @@ pub struct PasskeyRecord {
 pub struct WebSessionRecord {
     pub id: String,
     pub user_id: String,
+    /// SHA-256 of the session cookie. Never send this to browsers.
+    #[serde(skip_serializing)]
     pub token_hash: String,
     pub mfa_verified: bool,
+    pub mfa_verified_at: Option<DateTime<Utc>>,
     pub ip: String,
     pub user_agent: String,
     pub expires_at: DateTime<Utc>,
@@ -149,6 +153,7 @@ pub struct DeviceRecord {
     pub last_endpoint: Option<String>,
     pub posture_json: Option<serde_json::Value>,
     pub posture_ok: bool,
+    pub key_rotated_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -173,6 +178,7 @@ pub struct DeviceAuthRequestRecord {
     pub id: String,
     pub device_id: String,
     pub user_code: String,
+    #[serde(skip_serializing)]
     pub device_code_hash: String,
     pub state: String,
     pub tenant_id: Option<String>,
@@ -296,4 +302,16 @@ pub struct AgentBinarySlotRecord {
     pub signed_pe: bool,
     pub file_path: String,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScimTokenRecord {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing)]
+    pub token_hash: String,
+    pub created_by: String,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
 }

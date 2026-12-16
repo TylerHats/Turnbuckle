@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { CheckCircle2, ShieldAlert } from 'lucide-react';
 import { apiFetch } from '../api';
 import type { TenantMembership } from '../types';
@@ -13,6 +13,30 @@ export const DeviceAuthPage: React.FC<Props> = ({ memberships }) => {
   const [tenantId, setTenantId] = useState(memberships[0]?.tenant_id || '');
   const [done, setDone] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [devicePreview, setDevicePreview] = useState<string | null>(null);
+
+  useEffect(() => {
+    const trimmed = code.trim();
+    if (trimmed.length < 9) {
+      setDevicePreview(null);
+      return;
+    }
+    let cancelled = false;
+    apiFetch<{ device_name: string; os: string; arch: string; state: string }>(
+      `/auth/device/lookup?user_code=${encodeURIComponent(trimmed)}`
+    )
+      .then((info) => {
+        if (!cancelled) {
+          setDevicePreview(`${info.device_name} · ${info.os}/${info.arch} · ${info.state}`);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDevicePreview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [code]);
 
   async function approve(e: React.FormEvent) {
     e.preventDefault();
@@ -48,6 +72,9 @@ export const DeviceAuthPage: React.FC<Props> = ({ memberships }) => {
           <div>
             <label className="block text-xs font-medium mb-1">Device Verification Code</label>
             <input className="tb-input font-mono uppercase" required value={code} onChange={(e) => setCode(e.target.value)} placeholder="XXXX-XXXX" />
+            {devicePreview && (
+              <p className="text-xs mt-2 opacity-80">This code belongs to {devicePreview}. Approve it only if that matches the device in front of you.</p>
+            )}
           </div>
           {memberships.length > 0 && (
             <div>

@@ -17,15 +17,16 @@ use axum::{
 use chrono::{Duration, Utc};
 use serde::Deserialize;
 use std::net::SocketAddr;
+use turnbuckle_crypto::{random_token_urlsafe, sha256_hex};
 use turnbuckle_db::{CrossTenantBridgeRecord, OidcProviderRecord};
 use turnbuckle_proto::{BrandingConfig, ControlWsMessage, Permission, RelayNetworkConfig};
 use uuid::Uuid;
 
-use crate::middleware::{authenticate_request, peer_ip_opt};
+use crate::middleware::{authenticate_request, peer_ip_opt, require_admin_step_up};
 use crate::services::{alerts, backup, peermap, signing, smtp, updater};
 use crate::state::{
-    AppState, BackupScheduleSettings, DownloadSafetySettings, ProxySettings, SiemSettings,
-    SigningSettings, SmtpSettings, UpdaterSettings,
+    AppState, BackupScheduleSettings, DownloadSafetySettings, ProxySettings, SecuritySettings,
+    SiemSettings, SigningSettings, SmtpSettings, UpdaterSettings,
 };
 
 pub async fn get_system_overview(
@@ -44,13 +45,29 @@ pub async fn get_system_overview(
     let proxy = state.proxy_settings.read().await.clone();
     let relay = state.relay.get_config().await;
     let branding = state.branding.read().await.clone();
-    let download_safety = state
+    let mut download_safety = state
         .db
         .get_setting_secret::<DownloadSafetySettings>(&state.vault, "download_safety")
         .await
         .ok()
         .flatten()
         .unwrap_or_default();
+    if !download_safety.access_pin.is_empty() {
+        download_safety.access_pin = "••••••••".to_string();
+    }
+    if !download_safety.turnstile_secret_key.is_empty() {
+        download_safety.turnstile_secret_key = "••••••••".to_string();
+    }
+    let mut security_cfg = state
+        .db
+        .get_setting_secret::<SecuritySettings>(&state.vault, "security_settings")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if !security_cfg.metrics_token.is_empty() {
+        security_cfg.metrics_token = "••••••••".to_string();
+    }
     let mut smtp_cfg = state
         .db
         .get_setting_secret::<SmtpSettings>(&state.vault, "smtp_settings")
@@ -107,6 +124,7 @@ pub async fn get_system_overview(
         "backup_schedule": backup_schedule,
         "updater": updater_cfg,
         "siem": siem_cfg,
+        "security": security_cfg,
         "online_agents": state.hub.online_device_ids.read().await.len(),
         "wss_relay_peers": state.relay.wss_hub.active_peer_count().await
     }))
@@ -180,7 +198,7 @@ pub async fn update_download_safety(
     connect: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     method: Method,
-    Json(cfg): Json<DownloadSafetySettings>,
+    Json(mut cfg): Json<DownloadSafetySettings>,
 ) -> impl IntoResponse {
     let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
         Ok(a) => a,
@@ -189,10 +207,30 @@ pub async fn update_download_safety(
     if !auth.has_system_perm(Permission::SystemDownloadSafetyManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    if cfg.access_pin.contains('•') || cfg.turnstile_secret_key.contains('•') {
+        if let Ok(Some(prev)) = state
+            .db
+            .get_setting_secret::<DownloadSafetySettings>(&state.vault, "download_safety")
+            .await
+        {
+            if cfg.access_pin.contains('•') {
+                cfg.access_pin = prev.access_pin;
+            }
+            if cfg.turnstile_secret_key.contains('•') {
+                cfg.turnstile_secret_key = prev.turnstile_secret_key;
+            }
+        }
+    }
     let _ = state
         .db
         .set_setting_secret(&state.vault, "download_safety", &cfg)
         .await;
+    if !cfg.access_pin.is_empty() {
+        cfg.access_pin = "••••••••".to_string();
+    }
+    if !cfg.turnstile_secret_key.is_empty() {
+        cfg.turnstile_secret_key = "••••••••".to_string();
+    }
     Json(cfg).into_response()
 }
 
@@ -463,6 +501,9 @@ pub async fn list_bridges(
     if !auth.has_system_perm(Permission::SystemBridgesManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
     Json(state.db.list_bridges().await.unwrap_or_default()).into_response()
 }
 
@@ -493,6 +534,9 @@ pub async fn create_bridge(
     };
     if !auth.has_system_perm(Permission::SystemBridgesManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
     }
     let rec = CrossTenantBridgeRecord {
         id: Uuid::new_v4().to_string(),
@@ -546,6 +590,9 @@ pub async fn delete_bridge(
     if !auth.has_system_perm(Permission::SystemBridgesManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
     let existing = state.db.list_bridges().await.unwrap_or_default();
     let _ = state.db.delete_bridge(&bridge_id).await;
     if let Some(b) = existing.into_iter().find(|x| x.id == bridge_id) {
@@ -571,6 +618,9 @@ pub async fn list_oidc_providers_admin(
     };
     if !auth.has_system_perm(Permission::SystemOidcManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
     }
     let list: Vec<serde_json::Value> = state
         .db
@@ -626,6 +676,9 @@ pub async fn upsert_oidc_provider_admin(
     };
     if !auth.has_system_perm(Permission::SystemOidcManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
     }
     let id = req.id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let enc_secret = if req.client_secret.contains('•') || req.client_secret.is_empty() {
@@ -689,6 +742,9 @@ pub async fn delete_oidc_provider_admin(
     };
     if !auth.has_system_perm(Permission::SystemOidcManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
     }
     let _ = state.db.delete_oidc_provider(&id).await;
     Json(serde_json::json!({ "ok": true })).into_response()
@@ -768,6 +824,9 @@ pub async fn download_backup_file(
     if !auth.has_system_perm(Permission::SystemBackupsManage) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
     let clean = std::path::Path::new(&filename)
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -801,6 +860,9 @@ pub async fn inspect_backup_upload(
     if !auth.has_system_perm(Permission::SystemBackupsManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
     while let Ok(Some(field)) = multipart.next_field().await {
         if field.name() == Some("file") {
             let Ok(bytes) = field.bytes().await else { continue; };
@@ -826,6 +888,9 @@ pub async fn restore_backup_upload(
     };
     if !auth.has_system_perm(Permission::SystemBackupsManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
     }
     while let Ok(Some(field)) = multipart.next_field().await {
         if field.name() == Some("file") {
@@ -879,6 +944,156 @@ pub async fn update_updater_settings(
     }
     let _ = state.db.set_setting("updater_settings", &cfg).await;
     Json(cfg).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct SyncUpdatesReq {
+    pub os: Option<String>,
+}
+
+pub async fn sync_updates_admin(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    method: Method,
+    Json(req): Json<Option<SyncUpdatesReq>>,
+) -> impl IntoResponse {
+    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if !auth.has_system_perm(Permission::SystemUpdatesManage) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    let filter_os = req.as_ref().and_then(|r| r.os.as_deref());
+    match updater::sync_release_slots_from_github(&state, filter_os).await {
+        Ok(results) => Json(serde_json::json!({ "ok": true, "results": results })).into_response(),
+        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PushOtaReq {
+    pub mandatory: Option<bool>,
+}
+
+pub async fn push_device_ota_admin(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    method: Method,
+    AxumPath(device_id): AxumPath<String>,
+    Json(req): Json<Option<PushOtaReq>>,
+) -> impl IntoResponse {
+    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if !auth.has_system_perm(Permission::SystemUpdatesManage) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    let mandatory = req.and_then(|r| r.mandatory).unwrap_or(true);
+    match updater::push_device_ota_recovery(&state, &device_id, mandatory).await {
+        Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+pub async fn update_security_settings(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    method: Method,
+    Json(mut cfg): Json<SecuritySettings>,
+) -> impl IntoResponse {
+    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if !auth.has_system_perm(Permission::SystemSettingsWrite) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    if cfg.metrics_token.contains('•') {
+        if let Ok(Some(prev)) = state
+            .db
+            .get_setting_secret::<SecuritySettings>(&state.vault, "security_settings")
+            .await
+        {
+            cfg.metrics_token = prev.metrics_token;
+        }
+    }
+    let _ = state
+        .db
+        .set_setting_secret(&state.vault, "security_settings", &cfg)
+        .await;
+    if !cfg.metrics_token.is_empty() {
+        cfg.metrics_token = "••••••••".to_string();
+    }
+    Json(cfg).into_response()
+}
+
+pub async fn list_scim_tokens_admin(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    method: Method,
+) -> impl IntoResponse {
+    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if !auth.has_system_perm(Permission::SystemOidcManage) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    Json(state.db.list_scim_tokens().await.unwrap_or_default()).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CreateScimTokenReq {
+    pub name: String,
+}
+
+pub async fn create_scim_token_admin(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    method: Method,
+    Json(req): Json<CreateScimTokenReq>,
+) -> impl IntoResponse {
+    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if !auth.has_system_perm(Permission::SystemOidcManage) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
+    let raw = format!("tbscim_{}", random_token_urlsafe(32));
+    let hash = sha256_hex(raw.as_bytes());
+    match state.db.create_scim_token(&req.name, &hash, &auth.user.id).await {
+        Ok(rec) => Json(serde_json::json!({ "record": rec, "plaintext_token": raw })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+    }
+}
+
+pub async fn revoke_scim_token_admin(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    method: Method,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if !auth.has_system_perm(Permission::SystemOidcManage) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    let _ = state.db.revoke_scim_token(&id).await;
+    Json(serde_json::json!({ "ok": true })).into_response()
 }
 
 pub async fn list_agent_slots_admin(
