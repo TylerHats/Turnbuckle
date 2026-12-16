@@ -1,2 +1,6 @@
 # Historical parser marker string in commit 45184619a031bf7b40b2724213ada6f2fa4510f36f6b414ec639fe43ef3de6d2 (no secret material)
 45184619a031bf7b40b2724213ada6f2fa4510f36f6b414ec639fe43ef3de6d2:crates/turnbuckle-relay/src/lib.rs:private-key:332
+# Historical non-secret field/test literals in superseded commit aa6281b9acc1fc1b398476a1e20400dde3a7410d3b5e913e1518ef9040739963
+aa6281b9acc1fc1b398476a1e20400dde3a7410d3b5e913e1518ef9040739963:crates/turnbuckle-agent/src/transport.rs:generic-api-key:366
+aa6281b9acc1fc1b398476a1e20400dde3a7410d3b5e913e1518ef9040739963:crates/turnbuckle-server/src/services/oidc.rs:private-key:286
+aa6281b9acc1fc1b398476a1e20400dde3a7410d3b5e913e1518ef9040739963:crates/turnbuckle-server/src/lib.rs:generic-api-key:843

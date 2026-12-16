@@ -1,18 +1,47 @@
-//! Native OpenID Connect (OIDC) client backed by `jsonwebtoken` (`ring`).
-//! Eliminates transitive `rsa` (Marvin Attack) dependency while enforcing
+//! Native OpenID Connect (OIDC) client backed by `ring`.
+//! Eliminates `jsonwebtoken` and transitive `rsa` (Marvin Attack) dependencies while enforcing
 //! Discovery, S256 PKCE, state/nonce binding, and asymmetric JWKS verification.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use jsonwebtoken::{
-    decode, decode_header,
-    jwk::{AlgorithmParameters, JwkSet},
-    Algorithm, DecodingKey, Validation,
-};
+use ring::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use turnbuckle_crypto::random_token_urlsafe;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct JwkSet {
+    pub keys: Vec<Jwk>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Jwk {
+    pub kty: String,
+    #[serde(default)]
+    pub kid: Option<String>,
+    #[serde(default, rename = "use")]
+    pub key_use: Option<String>,
+    #[serde(default)]
+    pub alg: Option<String>,
+    #[serde(default)]
+    pub crv: Option<String>,
+    #[serde(default)]
+    pub n: Option<String>,
+    #[serde(default)]
+    pub e: Option<String>,
+    #[serde(default)]
+    pub x: Option<String>,
+    #[serde(default)]
+    pub y: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct JwtHeader {
+    alg: String,
+    #[serde(default)]
+    kid: Option<String>,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct OidcDiscovery {
@@ -151,6 +180,149 @@ pub async fn exchange_code(
     serde_json::from_str(&body_text).context("parsing OIDC token response JSON")
 }
 
+fn expected_kty_for_alg(alg: &str) -> Option<&'static str> {
+    match alg {
+        "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" => Some("RSA"),
+        "ES256" | "ES384" => Some("EC"),
+        "EdDSA" => Some("OKP"),
+        _ => None,
+    }
+}
+
+fn select_jwk<'a>(jwks: &'a JwkSet, header: &JwtHeader, expected_kty: &str) -> Result<&'a Jwk> {
+    let signing_keys: Vec<&Jwk> = jwks
+        .keys
+        .iter()
+        .filter(|k| k.key_use.as_deref() != Some("enc") && k.kty != "oct")
+        .collect();
+
+    let jwk = if let Some(kid) = header.kid.as_deref() {
+        signing_keys
+            .into_iter()
+            .find(|k| k.kid.as_deref() == Some(kid))
+            .ok_or_else(|| anyhow!("No matching signing JWK found for kid '{kid}'"))?
+    } else {
+        let mut by_kty = signing_keys
+            .into_iter()
+            .filter(|k| k.kty == expected_kty);
+        let first = by_kty
+            .next()
+            .ok_or_else(|| anyhow!("No usable signing JWK in JWKS for kty '{expected_kty}'"))?;
+        if by_kty.next().is_some() && header.alg.is_empty() {
+            bail!("Ambiguous JWKS without kid");
+        }
+        first
+    };
+
+    if jwk.kty != expected_kty {
+        bail!(
+            "JWK key type '{}' does not match token algorithm '{}'",
+            jwk.kty,
+            header.alg
+        );
+    }
+    if let Some(jwk_alg) = jwk.alg.as_deref() {
+        if jwk_alg != header.alg {
+            bail!(
+                "JWK alg '{}' does not match token header alg '{}'",
+                jwk_alg,
+                header.alg
+            );
+        }
+    }
+    Ok(jwk)
+}
+
+fn decode_jwk_coord(field: Option<&str>, name: &str, width: usize) -> Result<Vec<u8>> {
+    let b64 = field.ok_or_else(|| anyhow!("EC JWK missing '{name}' coordinate"))?;
+    let raw = URL_SAFE_NO_PAD
+        .decode(b64)
+        .with_context(|| format!("decoding EC JWK '{name}' coordinate"))?;
+    let trimmed = if raw.len() > width && raw.iter().take(raw.len() - width).all(|&b| b == 0) {
+        &raw[raw.len() - width..]
+    } else {
+        raw.as_slice()
+    };
+    if trimmed.len() > width {
+        bail!("EC JWK '{name}' coordinate exceeds {width} bytes");
+    }
+    let mut padded = vec![0u8; width];
+    padded[width - trimmed.len()..].copy_from_slice(trimmed);
+    Ok(padded)
+}
+
+fn verify_jws_signature(
+    alg: &str,
+    jwk: &Jwk,
+    signing_input: &[u8],
+    sig: &[u8],
+) -> Result<()> {
+    match alg {
+        "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" => {
+            let n_b64 = jwk.n.as_deref().ok_or_else(|| anyhow!("RSA JWK missing 'n'"))?;
+            let e_b64 = jwk.e.as_deref().ok_or_else(|| anyhow!("RSA JWK missing 'e'"))?;
+            let n_raw = URL_SAFE_NO_PAD.decode(n_b64).context("decoding RSA JWK 'n'")?;
+            let e_raw = URL_SAFE_NO_PAD.decode(e_b64).context("decoding RSA JWK 'e'")?;
+            let n_trim = match n_raw.iter().position(|&b| b != 0) {
+                Some(idx) => &n_raw[idx..],
+                None => bail!("Invalid zero RSA modulus"),
+            };
+            let e_trim = match e_raw.iter().position(|&b| b != 0) {
+                Some(idx) => &e_raw[idx..],
+                None => bail!("Invalid zero RSA exponent"),
+            };
+            let rsa_alg: &'static signature::RsaParameters = match alg {
+                "RS256" => &signature::RSA_PKCS1_2048_8192_SHA256,
+                "RS384" => &signature::RSA_PKCS1_2048_8192_SHA384,
+                "RS512" => &signature::RSA_PKCS1_2048_8192_SHA512,
+                "PS256" => &signature::RSA_PSS_2048_8192_SHA256,
+                "PS384" => &signature::RSA_PSS_2048_8192_SHA384,
+                "PS512" => &signature::RSA_PSS_2048_8192_SHA512,
+                _ => unreachable!(),
+            };
+            RsaPublicKeyComponents { n: n_trim, e: e_trim }
+                .verify(rsa_alg, signing_input, sig)
+                .map_err(|_| anyhow!("OIDC ID token RSA signature verification failed"))?;
+        }
+        "ES256" | "ES384" => {
+            let (expected_crv, width, ec_alg): (&str, usize, &dyn signature::VerificationAlgorithm) =
+                match alg {
+                    "ES256" => ("P-256", 32, &signature::ECDSA_P256_SHA256_FIXED),
+                    "ES384" => ("P-384", 48, &signature::ECDSA_P384_SHA384_FIXED),
+                    _ => unreachable!(),
+                };
+            if let Some(crv) = jwk.crv.as_deref() {
+                if crv != expected_crv {
+                    bail!("EC JWK curve '{crv}' does not match algorithm '{alg}'");
+                }
+            }
+            let x = decode_jwk_coord(jwk.x.as_deref(), "x", width)?;
+            let y = decode_jwk_coord(jwk.y.as_deref(), "y", width)?;
+            let mut sec1 = Vec::with_capacity(1 + width * 2);
+            sec1.push(0x04);
+            sec1.extend_from_slice(&x);
+            sec1.extend_from_slice(&y);
+            UnparsedPublicKey::new(ec_alg, &sec1)
+                .verify(signing_input, sig)
+                .map_err(|_| anyhow!("OIDC ID token ECDSA signature verification failed"))?;
+        }
+        "EdDSA" => {
+            if let Some(crv) = jwk.crv.as_deref() {
+                if crv != "Ed25519" {
+                    bail!("Unsupported OKP curve '{crv}' for EdDSA");
+                }
+            }
+            let x_b64 = jwk.x.as_deref().ok_or_else(|| anyhow!("EdDSA JWK missing 'x'"))?;
+            let x_bytes = URL_SAFE_NO_PAD.decode(x_b64).context("decoding EdDSA JWK 'x'")?;
+            UnparsedPublicKey::new(&signature::ED25519, &x_bytes)
+                .verify(signing_input, sig)
+                .map_err(|_| anyhow!("OIDC ID token EdDSA signature verification failed"))?;
+        }
+        _ => bail!("Unsupported asymmetric OIDC ID token algorithm: {alg}"),
+    }
+    Ok(())
+}
+
 pub fn verify_id_token_with_jwks(
     id_token: &str,
     jwks: &JwkSet,
@@ -159,51 +331,78 @@ pub fn verify_id_token_with_jwks(
     expected_nonce: &str,
     validate_exp: bool,
 ) -> Result<VerifiedIdTokenClaims> {
-    let header = decode_header(id_token).context("decoding ID token header")?;
-    // Reject symmetric HMAC / none algorithms to prevent key confusion attacks
-    let allowed_alg = matches!(
-        header.alg,
-        Algorithm::RS256
-            | Algorithm::RS384
-            | Algorithm::RS512
-            | Algorithm::PS256
-            | Algorithm::PS384
-            | Algorithm::PS512
-            | Algorithm::ES256
-            | Algorithm::ES384
-            | Algorithm::EdDSA
-    );
-    if !allowed_alg {
-        bail!("Unsupported asymmetric OIDC ID token algorithm: {:?}", header.alg);
+    let mut parts = id_token.split('.');
+    let header_b64 = parts.next().ok_or_else(|| anyhow!("Malformed OIDC ID token"))?;
+    let payload_b64 = parts.next().ok_or_else(|| anyhow!("Malformed OIDC ID token"))?;
+    let sig_b64 = parts.next().ok_or_else(|| anyhow!("Malformed OIDC ID token"))?;
+    if parts.next().is_some() {
+        bail!("Malformed OIDC ID token: unexpected extra segments");
     }
 
-    let jwk = if let Some(kid) = header.kid.as_deref() {
-        jwks.find(kid)
-            .ok_or_else(|| anyhow!("No matching JWK found for kid '{kid}'"))?
-    } else if jwks.keys.len() == 1 {
-        &jwks.keys[0]
-    } else {
-        jwks.keys
+    let header_bytes = URL_SAFE_NO_PAD
+        .decode(header_b64)
+        .context("decoding OIDC ID token header")?;
+    let header: JwtHeader =
+        serde_json::from_slice(&header_bytes).context("parsing OIDC ID token header JSON")?;
+
+    // Reject symmetric HMAC / none / unknown algorithms before touching JWKS
+    let expected_kty = expected_kty_for_alg(&header.alg)
+        .ok_or_else(|| anyhow!("Unsupported asymmetric OIDC ID token algorithm: {}", header.alg))?;
+
+    let jwk = select_jwk(jwks, &header, expected_kty)?;
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .context("decoding OIDC ID token signature")?;
+    let signing_input = format!("{header_b64}.{payload_b64}");
+    verify_jws_signature(&header.alg, jwk, signing_input.as_bytes(), &sig_bytes)?;
+
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .context("decoding OIDC ID token payload")?;
+    let claims: VerifiedIdTokenClaims =
+        serde_json::from_slice(&payload_bytes).context("parsing OIDC ID token claims JSON")?;
+
+    let norm_expected_iss = expected_issuer.trim_end_matches('/');
+    let got_iss = claims
+        .iss
+        .as_deref()
+        .map(|s| s.trim_end_matches('/'))
+        .ok_or_else(|| anyhow!("OIDC ID token missing 'iss' claim"))?;
+    if got_iss != norm_expected_iss {
+        bail!(
+            "OIDC ID token issuer mismatch: expected '{}', got '{}'",
+            expected_issuer,
+            claims.iss.as_deref().unwrap_or_default()
+        );
+    }
+
+    let aud_ok = match claims.extra.get("aud") {
+        Some(serde_json::Value::String(s)) => s == expected_client_id,
+        Some(serde_json::Value::Array(arr)) => arr
             .iter()
-            .find(|k| !matches!(k.algorithm, AlgorithmParameters::OctetKey(_)))
-            .ok_or_else(|| anyhow!("No usable signing JWK in JWKS"))?
+            .any(|v| v.as_str() == Some(expected_client_id)),
+        _ => false,
     };
+    if !aud_ok {
+        bail!("OIDC ID token audience mismatch");
+    }
 
-    let key = DecodingKey::from_jwk(jwk).context("constructing DecodingKey from JWK")?;
-    let mut validation = Validation::new(header.alg);
-    validation.validate_exp = validate_exp;
-    validation.set_audience(&[expected_client_id]);
-    let norm_iss = expected_issuer.trim_end_matches('/').to_string();
-    let slash_iss = format!("{norm_iss}/");
-    validation.set_issuer(&[norm_iss.as_str(), slash_iss.as_str(), expected_issuer]);
+    if validate_exp {
+        let now = chrono::Utc::now().timestamp();
+        if claims.exp == 0 || (claims.exp as i64) + 60 < now {
+            bail!("OIDC ID token is expired");
+        }
+        if let Some(nbf) = claims.extra.get("nbf").and_then(|v| v.as_i64()) {
+            if now + 60 < nbf {
+                bail!("OIDC ID token is not yet valid");
+            }
+        }
+    }
 
-    let token_data = decode::<VerifiedIdTokenClaims>(id_token, &key, &validation)
-        .context("verifying OIDC ID token signature and claims")?;
-
-    if token_data.claims.nonce.as_deref() != Some(expected_nonce) {
+    if claims.nonce.as_deref() != Some(expected_nonce) {
         bail!("OIDC ID token nonce mismatch");
     }
-    Ok(token_data.claims)
+    Ok(claims)
 }
 
 pub async fn fetch_jwks_and_verify_id_token(
@@ -247,7 +446,17 @@ pub async fn fetch_userinfo(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jsonwebtoken::{encode, EncodingKey, Header};
+    use ring::rand::SystemRandom;
+    use ring::signature::{EcdsaKeyPair, Ed25519KeyPair, KeyPair};
+
+    fn sign_jwt(header: serde_json::Value, claims: serde_json::Value, sign_fn: impl FnOnce(&[u8]) -> Vec<u8>) -> String {
+        let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
+        let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+        let signing_input = format!("{h}.{p}");
+        let sig = sign_fn(signing_input.as_bytes());
+        let s = URL_SAFE_NO_PAD.encode(sig);
+        format!("{signing_input}.{s}")
+    }
 
     #[test]
     fn test_pkce_and_auth_url_scope_dedup() {
@@ -281,28 +490,116 @@ mod tests {
     }
 
     #[test]
-    fn test_jwks_verification_rejects_bad_nonce_issuer_exp_and_hmac() {
-        // Verify symmetric algorithm confusion is explicitly blocked before decoding any JWK
-        let fake_hmac_header = Header::new(Algorithm::HS256);
-        let dummy_claims = serde_json::json!({
-            "sub": "u1",
+    fn test_jwks_verification_roundtrip_and_rejections() {
+        let rng = SystemRandom::new();
+
+        // Ephemeral P-256 ES256 keypair generated at test runtime
+        let ec_pkcs8 = EcdsaKeyPair::generate_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let ec_kp = EcdsaKeyPair::from_pkcs8(&signature::ECDSA_P256_SHA256_FIXED_SIGNING, ec_pkcs8.as_ref(), &rng).unwrap();
+        let ec_pub = ec_kp.public_key().as_ref();
+        assert_eq!(ec_pub.len(), 65);
+        assert_eq!(ec_pub[0], 0x04);
+
+        // Ephemeral Ed25519 keypair generated at test runtime
+        let ed_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let ed_kp = Ed25519KeyPair::from_pkcs8(ed_pkcs8.as_ref()).unwrap();
+
+        let jwks = JwkSet {
+            keys: vec![
+                Jwk {
+                    kty: "EC".to_string(),
+                    kid: Some("ec-1".to_string()),
+                    key_use: Some("sig".to_string()),
+                    alg: Some("ES256".to_string()),
+                    crv: Some("P-256".to_string()),
+                    n: None,
+                    e: None,
+                    x: Some(URL_SAFE_NO_PAD.encode(&ec_pub[1..33])),
+                    y: Some(URL_SAFE_NO_PAD.encode(&ec_pub[33..65])),
+                },
+                Jwk {
+                    kty: "OKP".to_string(),
+                    kid: Some("ed-1".to_string()),
+                    key_use: Some("sig".to_string()),
+                    alg: Some("EdDSA".to_string()),
+                    crv: Some("Ed25519".to_string()),
+                    n: None,
+                    e: None,
+                    x: Some(URL_SAFE_NO_PAD.encode(ed_kp.public_key().as_ref())),
+                    y: None,
+                },
+            ],
+        };
+
+        let future_exp = (chrono::Utc::now().timestamp() + 300) as usize;
+        let valid_claims = serde_json::json!({
+            "sub": "u-oidc-1",
+            "iss": "https://auth.example.com/",
+            "aud": ["c1", "extra"],
+            "nonce": "n1",
+            "email": "u1@example.com",
+            "exp": future_exp
+        });
+
+        let es_tok = sign_jwt(
+            serde_json::json!({"alg": "ES256", "kid": "ec-1", "typ": "JWT"}),
+            valid_claims.clone(),
+            |msg| ec_kp.sign(&rng, msg).unwrap().as_ref().to_vec(),
+        );
+        let verified = verify_id_token_with_jwks(&es_tok, &jwks, "https://auth.example.com", "c1", "n1", true).unwrap();
+        assert_eq!(verified.sub, "u-oidc-1");
+        assert_eq!(verified.email.as_deref(), Some("u1@example.com"));
+
+        let ed_tok = sign_jwt(
+            serde_json::json!({"alg": "EdDSA", "kid": "ed-1", "typ": "JWT"}),
+            valid_claims.clone(),
+            |msg| ed_kp.sign(msg).as_ref().to_vec(),
+        );
+        let verified_ed = verify_id_token_with_jwks(&ed_tok, &jwks, "https://auth.example.com/", "c1", "n1", true).unwrap();
+        assert_eq!(verified_ed.sub, "u-oidc-1");
+
+        // 1. Symmetric HS256 / alg confusion rejected
+        let hs_tok = sign_jwt(
+            serde_json::json!({"alg": "HS256", "typ": "JWT"}),
+            valid_claims.clone(),
+            |_| b"hmac-sig".to_vec(),
+        );
+        let err = verify_id_token_with_jwks(&hs_tok, &jwks, "https://auth.example.com/", "c1", "n1", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Unsupported asymmetric"), "got: {err}");
+
+        // 2. Wrong kid / kty confusion rejected
+        let kty_mismatch = sign_jwt(
+            serde_json::json!({"alg": "ES256", "kid": "ed-1", "typ": "JWT"}),
+            valid_claims.clone(),
+            |msg| ec_kp.sign(&rng, msg).unwrap().as_ref().to_vec(),
+        );
+        assert!(verify_id_token_with_jwks(&kty_mismatch, &jwks, "https://auth.example.com/", "c1", "n1", true).is_err());
+
+        // 3. Tampered signature rejected
+        let mut tampered = es_tok.clone();
+        tampered.pop();
+        tampered.push(if es_tok.ends_with('A') { 'B' } else { 'A' });
+        assert!(verify_id_token_with_jwks(&tampered, &jwks, "https://auth.example.com/", "c1", "n1", true).is_err());
+
+        // 4. Wrong nonce / issuer / audience / expired token rejected
+        assert!(verify_id_token_with_jwks(&es_tok, &jwks, "https://auth.example.com/", "c1", "wrong-nonce", true).is_err());
+        assert!(verify_id_token_with_jwks(&es_tok, &jwks, "https://evil.example.com/", "c1", "n1", true).is_err());
+        assert!(verify_id_token_with_jwks(&es_tok, &jwks, "https://auth.example.com/", "other-client", "n1", true).is_err());
+
+        let expired_claims = serde_json::json!({
+            "sub": "u-oidc-1",
             "iss": "https://auth.example.com/",
             "aud": "c1",
             "nonce": "n1",
-            "exp": 9999999999usize
+            "exp": (chrono::Utc::now().timestamp() - 120) as usize
         });
-        let hs_tok = encode(&fake_hmac_header, &dummy_claims, &EncodingKey::from_secret(b"secret")).unwrap();
-        let empty_jwks = JwkSet { keys: vec![] };
-        let err = verify_id_token_with_jwks(
-            &hs_tok,
-            &empty_jwks,
-            "https://auth.example.com/",
-            "c1",
-            "n1",
-            false,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("Unsupported asymmetric"), "got: {err}");
+        let exp_tok = sign_jwt(
+            serde_json::json!({"alg": "ES256", "kid": "ec-1", "typ": "JWT"}),
+            expired_claims,
+            |msg| ec_kp.sign(&rng, msg).unwrap().as_ref().to_vec(),
+        );
+        assert!(verify_id_token_with_jwks(&exp_tok, &jwks, "https://auth.example.com/", "c1", "n1", true).is_err());
     }
 }
