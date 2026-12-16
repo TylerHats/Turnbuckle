@@ -10,9 +10,14 @@ RUN npm run build
 FROM --platform=$BUILDPLATFORM rust:1-bookworm AS rust-builder
 ARG TARGETARCH
 WORKDIR /build
-RUN apt-get update && apt-get install -y --no-install-recommends \
-      pkg-config gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-    && rm -rf /var/lib/apt/lists/*
+RUN if [ "$TARGETARCH" = "arm64" ]; then \
+      dpkg --add-architecture arm64 && \
+      apt-get update && apt-get install -y --no-install-recommends \
+        pkg-config gcc-aarch64-linux-gnu libc6-dev-arm64-cross libssl-dev:arm64; \
+    else \
+      apt-get update && apt-get install -y --no-install-recommends \
+        pkg-config libssl-dev; \
+    fi && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY branding/ ./branding/
 COPY crates/ ./crates/
@@ -21,6 +26,10 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
       CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc \
       AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+      PKG_CONFIG_ALLOW_CROSS=1 \
+      PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig \
+      AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_LIB_DIR=/usr/lib/aarch64-linux-gnu \
+      AARCH64_UNKNOWN_LINUX_GNU_OPENSSL_INCLUDE_DIR=/usr/include \
       cargo build --release --target aarch64-unknown-linux-gnu -p turnbuckle-server && \
       cp target/aarch64-unknown-linux-gnu/release/turnbuckle-server /build/turnbuckle-server; \
     else \
