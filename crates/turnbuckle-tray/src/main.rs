@@ -1,3 +1,4 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 //! Cross-platform white-labeled system tray for Turnbuckle (`turnbuckle-tray`).
 //! Syncs live icon, product name, OS/Admin Light/Dark theme, Tenant Switcher, Exit Nodes,
 //! Smart DNS bypass status, and Browser Login/Re-Auth from `turnbuckle-agent` over local IPC.
@@ -6,7 +7,9 @@ mod ipc_client;
 
 use clap::Parser;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+use std::sync::Mutex;
 use tracing::info;
 use turnbuckle_proto::{AgentIpcRequest, AgentStatusSnapshot, DeviceState, ThemeMode};
 
@@ -22,6 +25,7 @@ struct Args {
     state_dir: Option<PathBuf>,
 }
 
+#[cfg(target_os = "linux")]
 fn load_tray_argb_icon(state_dir: &PathBuf, theme_mode: ThemeMode) -> (i32, i32, Vec<u8>) {
     let use_dark_icon_on_light_panel = match theme_mode {
         ThemeMode::Light => true,
@@ -54,6 +58,23 @@ fn load_tray_argb_icon(state_dir: &PathBuf, theme_mode: ThemeMode) -> (i32, i32,
         return (w as i32, h as i32, argb);
     }
     (1, 1, vec![255, 37, 99, 235])
+}
+
+fn format_status_label(s: &AgentStatusSnapshot) -> String {
+    match s.device_state {
+        DeviceState::FloatingUnassigned => "Status: Floating (Sign In Required)".to_string(),
+        DeviceState::PendingApproval => "Status: Pending Admin Approval".to_string(),
+        DeviceState::PausedReauth => "Status: Session Expired (Re-Auth Needed)".to_string(),
+        DeviceState::PausedPosture => "Status: Posture Quarantine".to_string(),
+        DeviceState::Revoked => "Status: Revoked".to_string(),
+        DeviceState::Active if s.trusted_network_paused_reason.is_some() => {
+            format!("Paused ({})", s.trusted_network_paused_reason.as_deref().unwrap_or("Trusted LAN"))
+        }
+        DeviceState::Active if s.tunnel_up => {
+            format!("Connected · {} ({} peers)", s.overlay_ip.as_deref().unwrap_or("-"), s.peer_count)
+        }
+        _ => "Disconnected".to_string(),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -97,20 +118,7 @@ mod linux_tray {
             let mut items: Vec<MenuItem<Self>> = Vec::new();
 
             if let Some(s) = snap {
-                let status_label = match s.device_state {
-                    DeviceState::FloatingUnassigned => "Status: Floating (Sign In Required)".to_string(),
-                    DeviceState::PendingApproval => "Status: Pending Admin Approval".to_string(),
-                    DeviceState::PausedReauth => "Status: Session Expired (Re-Auth Needed)".to_string(),
-                    DeviceState::PausedPosture => "Status: Posture Quarantine".to_string(),
-                    DeviceState::Revoked => "Status: Revoked".to_string(),
-                    DeviceState::Active if s.trusted_network_paused_reason.is_some() => {
-                        format!("Paused ({})", s.trusted_network_paused_reason.as_deref().unwrap_or("Trusted LAN"))
-                    }
-                    DeviceState::Active if s.tunnel_up => {
-                        format!("Connected · {} ({} peers)", s.overlay_ip.as_deref().unwrap_or("-"), s.peer_count)
-                    }
-                    _ => "Disconnected".to_string(),
-                };
+                let status_label = format_status_label(&s);
                 items.push(StandardItem {
                     label: status_label,
                     enabled: false,
@@ -273,31 +281,214 @@ mod linux_tray {
 mod windows_tray {
     use super::*;
     use std::ptr::{null, null_mut};
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        GetCursorPos, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        TrackPopupMenu, DispatchMessageW, GetMessageW, TranslateMessage, IDI_APPLICATION,
-        MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
-        WM_RBUTTONUP, WNDCLASSW,
+        AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW,
+        PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
+        TranslateMessage, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_GRAYED, MF_POPUP,
+        MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
+        WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
     };
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
+    const WM_STATUS_REFRESH: u32 = WM_APP + 2;
     const CMD_CONNECT: usize = 1001;
     const CMD_DISCONNECT: usize = 1002;
     const CMD_LOGIN: usize = 1003;
     const CMD_PORTAL: usize = 1004;
     const CMD_EXIT: usize = 1005;
+    const CMD_TENANT_BASE: usize = 2000;
+    const CMD_EXIT_NONE: usize = 3000;
+    const CMD_EXIT_BASE: usize = 3001;
 
-    static mut STATE_DIR_PTR: *const PathBuf = null();
-    static mut PORTAL_URL_PTR: *const String = null();
+    struct WinTrayState {
+        state_dir: PathBuf,
+        rt: tokio::runtime::Handle,
+        latest: Mutex<Option<AgentStatusSnapshot>>,
+        tenant_cmds: Mutex<Vec<uuid::Uuid>>,
+        exit_cmds: Mutex<Vec<uuid::Uuid>>,
+        active_hicon: Mutex<Option<isize>>,
+    }
+
+    static TRAY_STATE: OnceLock<WinTrayState> = OnceLock::new();
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn load_hicon(hinst: HMODULE, state: &WinTrayState, theme: ThemeMode) -> HICON {
+        let dark_panel = !matches!(theme, ThemeMode::Light);
+        let custom_path = state.state_dir.join("branding").join(if dark_panel {
+            "tray-dark.png"
+        } else {
+            "tray-light.png"
+        });
+        let png_bytes = std::fs::read(&custom_path).unwrap_or_else(|_| {
+            if dark_panel {
+                DEFAULT_TRAY_DARK_PNG.to_vec()
+            } else {
+                DEFAULT_TRAY_LIGHT_PNG.to_vec()
+            }
+        });
+        unsafe {
+            let png_icon = CreateIconFromResourceEx(
+                png_bytes.as_ptr(),
+                png_bytes.len() as u32,
+                1,
+                0x00030000,
+                32,
+                32,
+                LR_DEFAULTCOLOR,
+            );
+            if !png_icon.is_null() {
+                return png_icon;
+            }
+            let res_icon = LoadIconW(hinst, 1usize as *const u16);
+            if !res_icon.is_null() {
+                return res_icon;
+            }
+            LoadIconW(null_mut(), IDI_APPLICATION)
+        }
+    }
+
+    fn build_tooltip(snap: Option<&AgentStatusSnapshot>) -> String {
+        let Some(s) = snap else {
+            return "Turnbuckle (Waiting for Agent)".to_string();
+        };
+        format!("{} — {}", s.branding.app_name, format_status_label(s))
+    }
+
+    unsafe fn refresh_tray_icon(hwnd: HWND) {
+        let Some(st) = TRAY_STATE.get() else {
+            return;
+        };
+        let snap = st.latest.lock().unwrap().clone();
+        let theme = snap
+            .as_ref()
+            .map(|s| s.branding.theme_mode)
+            .unwrap_or(ThemeMode::Dark);
+        let tip = build_tooltip(snap.as_ref());
+        let hinst = GetModuleHandleW(null());
+        let hicon = load_hicon(hinst, st, theme);
+
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        nid.hIcon = hicon;
+        let tip_w = to_wide(&tip);
+        let copy_len = tip_w.len().min(nid.szTip.len());
+        nid.szTip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
+        Shell_NotifyIconW(NIM_MODIFY, &nid);
+
+        let mut guard = st.active_hicon.lock().unwrap();
+        if let Some(prev) = guard.replace(hicon as isize) {
+            if prev != hicon as isize {
+                DestroyIcon(prev as HICON);
+            }
+        }
+    }
+
+    unsafe fn show_context_menu(hwnd: HWND) {
+        let Some(st) = TRAY_STATE.get() else {
+            return;
+        };
+        let snap = st.latest.lock().unwrap().clone();
+        let menu = CreatePopupMenu();
+
+        if let Some(s) = snap {
+            let hdr = to_wide(&build_tooltip(Some(&s)));
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hdr.as_ptr());
+
+            if let Some(reason) = s.dns_bypassed_reason.as_deref() {
+                let dns_lbl = to_wide(&format!("DNS Bypassed: {reason}"));
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, dns_lbl.as_ptr());
+            }
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+
+            if s.tunnel_up {
+                let d_lbl = to_wide("Disconnect");
+                AppendMenuW(menu, MF_STRING, CMD_DISCONNECT, d_lbl.as_ptr());
+            } else {
+                let c_lbl = to_wide("Connect");
+                AppendMenuW(menu, MF_STRING, CMD_CONNECT, c_lbl.as_ptr());
+            }
+
+            let l_lbl = to_wide("Sign In / Re-Authenticate");
+            AppendMenuW(menu, MF_STRING, CMD_LOGIN, l_lbl.as_ptr());
+
+            if !s.available_tenants.is_empty() {
+                let sub = CreatePopupMenu();
+                let mut tids = Vec::with_capacity(s.available_tenants.len());
+                for (idx, t) in s.available_tenants.iter().enumerate() {
+                    tids.push(t.tenant_id);
+                    let lbl = to_wide(&if t.active {
+                        format!("● {}", t.tenant_name)
+                    } else {
+                        t.tenant_name.clone()
+                    });
+                    AppendMenuW(sub, MF_STRING, CMD_TENANT_BASE + idx, lbl.as_ptr());
+                }
+                *st.tenant_cmds.lock().unwrap() = tids;
+                let st_lbl = to_wide("Switch Tenant");
+                AppendMenuW(menu, MF_POPUP, sub as usize, st_lbl.as_ptr());
+            }
+
+            if !s.available_exit_nodes.is_empty() {
+                let sub = CreatePopupMenu();
+                let none_lbl = to_wide(if s.selected_exit_node_id.is_none() {
+                    "● None (Direct Internet)"
+                } else {
+                    "None (Direct Internet)"
+                });
+                AppendMenuW(sub, MF_STRING, CMD_EXIT_NONE, none_lbl.as_ptr());
+                let mut eids = Vec::with_capacity(s.available_exit_nodes.len());
+                for (idx, ex) in s.available_exit_nodes.iter().enumerate() {
+                    eids.push(ex.device_id);
+                    let lbl = to_wide(&if s.selected_exit_node_id == Some(ex.device_id) {
+                        format!("● {}", ex.name)
+                    } else {
+                        ex.name.clone()
+                    });
+                    AppendMenuW(sub, MF_STRING, CMD_EXIT_BASE + idx, lbl.as_ptr());
+                }
+                *st.exit_cmds.lock().unwrap() = eids;
+                let ex_lbl = to_wide("Exit Node (Internet Redirect)");
+                AppendMenuW(menu, MF_POPUP, sub as usize, ex_lbl.as_ptr());
+            }
+
+            let p_lbl = to_wide(&format!("Open {} Portal", s.branding.app_name));
+            AppendMenuW(menu, MF_STRING, CMD_PORTAL, p_lbl.as_ptr());
+        } else {
+            let w_lbl = to_wide("Waiting for Turnbuckle Agent Daemon...");
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w_lbl.as_ptr());
+        }
+
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let q_lbl = to_wide("Quit Tray");
+        AppendMenuW(menu, MF_STRING, CMD_EXIT, q_lbl.as_ptr());
+
+        let mut pt = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(hwnd);
+        TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            null(),
+        );
+        DestroyMenu(menu);
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -307,63 +498,70 @@ mod windows_tray {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
-            WM_TRAY_ICON if (lparam as u32) == WM_RBUTTONUP => {
-                let menu = CreatePopupMenu();
-                let c_lbl = to_wide("Connect");
-                let d_lbl = to_wide("Disconnect");
-                let l_lbl = to_wide("Sign In / Re-Authenticate");
-                let p_lbl = to_wide("Open Portal");
-                let q_lbl = to_wide("Quit Tray");
-                AppendMenuW(menu, MF_STRING, CMD_CONNECT, c_lbl.as_ptr());
-                AppendMenuW(menu, MF_STRING, CMD_DISCONNECT, d_lbl.as_ptr());
-                AppendMenuW(menu, MF_STRING, CMD_LOGIN, l_lbl.as_ptr());
-                AppendMenuW(menu, MF_STRING, CMD_PORTAL, p_lbl.as_ptr());
-                AppendMenuW(menu, MF_STRING, CMD_EXIT, q_lbl.as_ptr());
-                let mut pt = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut pt);
-                SetForegroundWindow(hwnd);
-                TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, 0, hwnd, null());
-                DestroyMenu(menu);
+            WM_TRAY_ICON if (lparam as u32) == WM_RBUTTONUP || (lparam as u32) == WM_LBUTTONUP => {
+                show_context_menu(hwnd);
+                0
+            }
+            WM_STATUS_REFRESH => {
+                refresh_tray_icon(hwnd);
                 0
             }
             WM_COMMAND => {
                 let cmd = wparam & 0xFFFF;
-                let sd = if !STATE_DIR_PTR.is_null() {
-                    (*STATE_DIR_PTR).clone()
-                } else {
-                    default_state_dir()
-                };
-                match cmd {
-                    CMD_CONNECT => {
-                        std::thread::spawn(move || {
-                            if let Ok(rt) = tokio::runtime::Runtime::new() {
-                                let _ = rt.block_on(send_ipc(&sd, AgentIpcRequest::Connect));
-                            }
-                        });
-                    }
-                    CMD_DISCONNECT => {
-                        std::thread::spawn(move || {
-                            if let Ok(rt) = tokio::runtime::Runtime::new() {
-                                let _ = rt.block_on(send_ipc(&sd, AgentIpcRequest::Disconnect));
-                            }
-                        });
-                    }
-                    CMD_LOGIN => {
-                        std::thread::spawn(move || {
-                            if let Ok(rt) = tokio::runtime::Runtime::new() {
-                                let _ = rt.block_on(send_ipc(&sd, AgentIpcRequest::StartLogin { tenant_slug: None }));
-                            }
-                        });
-                    }
-                    CMD_PORTAL => {
-                        if !PORTAL_URL_PTR.is_null() {
-                            open_url_in_browser(&(*PORTAL_URL_PTR));
+                if let Some(st) = TRAY_STATE.get() {
+                    let sd = st.state_dir.clone();
+                    match cmd {
+                        CMD_CONNECT => {
+                            st.rt.spawn(async move {
+                                let _ = send_ipc(&sd, AgentIpcRequest::Connect).await;
+                            });
                         }
+                        CMD_DISCONNECT => {
+                            st.rt.spawn(async move {
+                                let _ = send_ipc(&sd, AgentIpcRequest::Disconnect).await;
+                            });
+                        }
+                        CMD_LOGIN => {
+                            st.rt.spawn(async move {
+                                let _ = send_ipc(&sd, AgentIpcRequest::StartLogin { tenant_slug: None }).await;
+                            });
+                        }
+                        CMD_PORTAL => {
+                            let url = st
+                                .latest
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .map(|s| s.server_url.clone())
+                                .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+                            open_url_in_browser(&url);
+                        }
+                        CMD_EXIT_NONE => {
+                            st.rt.spawn(async move {
+                                let _ = send_ipc(&sd, AgentIpcRequest::SelectExitNode { device_id: None }).await;
+                            });
+                        }
+                        CMD_EXIT => {
+                            PostQuitMessage(0);
+                        }
+                        c if (CMD_TENANT_BASE..CMD_EXIT_NONE).contains(&c) => {
+                            let idx = c - CMD_TENANT_BASE;
+                            if let Some(&tid) = st.tenant_cmds.lock().unwrap().get(idx) {
+                                st.rt.spawn(async move {
+                                    let _ = send_ipc(&sd, AgentIpcRequest::SwitchTenant { tenant_id: tid }).await;
+                                });
+                            }
+                        }
+                        c if c >= CMD_EXIT_BASE => {
+                            let idx = c - CMD_EXIT_BASE;
+                            if let Some(&eid) = st.exit_cmds.lock().unwrap().get(idx) {
+                                st.rt.spawn(async move {
+                                    let _ = send_ipc(&sd, AgentIpcRequest::SelectExitNode { device_id: Some(eid) }).await;
+                                });
+                            }
+                        }
+                        _ => {}
                     }
-                    CMD_EXIT => {
-                        PostQuitMessage(0);
-                    }
-                    _ => {}
                 }
                 0
             }
@@ -376,26 +574,36 @@ mod windows_tray {
     }
 
     pub fn run(state_dir: PathBuf, rt: tokio::runtime::Runtime) {
-        let snap = rt
+        let initial_snap = rt
             .block_on(send_ipc(&state_dir, AgentIpcRequest::GetStatus))
             .ok()
             .and_then(|r| r.snapshot);
-        let brand_name = snap
+
+        let _ = TRAY_STATE.set(WinTrayState {
+            state_dir: state_dir.clone(),
+            rt: rt.handle().clone(),
+            latest: Mutex::new(initial_snap.clone()),
+            tenant_cmds: Mutex::new(Vec::new()),
+            exit_cmds: Mutex::new(Vec::new()),
+            active_hicon: Mutex::new(None),
+        });
+
+        let st = TRAY_STATE.get().expect("tray state");
+        let brand_name = initial_snap
             .as_ref()
             .map(|s| s.branding.app_name.clone())
             .unwrap_or_else(|| "Turnbuckle".to_string());
-        let portal_url = snap
+        let theme = initial_snap
             .as_ref()
-            .map(|s| s.server_url.clone())
-            .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
-
-        let boxed_sd = Box::leak(Box::new(state_dir));
-        let boxed_url = Box::leak(Box::new(portal_url));
+            .map(|s| s.branding.theme_mode)
+            .unwrap_or(ThemeMode::Dark);
+        let init_tip = build_tooltip(initial_snap.as_ref());
 
         unsafe {
-            STATE_DIR_PTR = boxed_sd;
-            PORTAL_URL_PTR = boxed_url;
             let hinst = GetModuleHandleW(null());
+            let hicon = load_hicon(hinst, st, theme);
+            *st.active_hicon.lock().unwrap() = Some(hicon as isize);
+
             let cls_name = to_wide("TurnbuckleTrayClass");
             let wc = WNDCLASSW {
                 style: 0,
@@ -403,7 +611,7 @@ mod windows_tray {
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: hinst,
-                hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+                hIcon: hicon,
                 hCursor: null_mut(),
                 hbrBackground: null_mut(),
                 lpszMenuName: null(),
@@ -431,11 +639,28 @@ mod windows_tray {
             nid.uID = 1;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY_ICON;
-            nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
-            let tip_w = to_wide(&brand_name);
+            nid.hIcon = hicon;
+            let tip_w = to_wide(&init_tip);
             let copy_len = tip_w.len().min(nid.szTip.len());
             nid.szTip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
             Shell_NotifyIconW(NIM_ADD, &nid);
+
+            let hwnd_raw = hwnd as isize;
+            rt.spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
+                loop {
+                    tick.tick().await;
+                    let Some(st) = TRAY_STATE.get() else {
+                        break;
+                    };
+                    if let Ok(resp) = send_ipc(&st.state_dir, AgentIpcRequest::GetStatus).await {
+                        if let Some(snap) = resp.snapshot {
+                            *st.latest.lock().unwrap() = Some(snap);
+                            PostMessageW(hwnd_raw as HWND, WM_STATUS_REFRESH, 0, 0);
+                        }
+                    }
+                }
+            });
 
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

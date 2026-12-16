@@ -1,3 +1,13 @@
 [target.x86_64-pc-windows-gnu]
 linker = "x86_64-w64-mingw32-gcc"
 ar = "x86_64-w64-mingw32-ar"
+rustflags = [
+  "-C", "link-arg=-Wl,--major-subsystem-version,6",
+  "-C", "link-arg=-Wl,--minor-subsystem-version,0",
+  "-C", "link-arg=-Wl,--major-os-version,6",
+  "-C", "link-arg=-Wl,--minor-os-version,0",
+  "-C", "link-arg=-Wl,--nxcompat",
+  "-C", "link-arg=-Wl,--dynamicbase",
+  "-C", "link-arg=-Wl,--high-entropy-va",
+  "-C", "link-arg=-Wl,--tsaware",
+]

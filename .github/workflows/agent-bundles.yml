@@ -33,6 +33,9 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
             cargo build --release --target aarch64-unknown-linux-gnu -p turnbuckle-agent -p turnbuckle-tray
           cargo build --release --target x86_64-pc-windows-gnu -p turnbuckle-agent -p turnbuckle-tray
+          python3 scripts/verify_pe_headers.py \
+            --agent target/x86_64-pc-windows-gnu/release/turnbuckle-agent.exe \
+            --tray target/x86_64-pc-windows-gnu/release/turnbuckle-tray.exe
 
       - name: Package bundles
         run: |

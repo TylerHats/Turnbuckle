@@ -41,6 +41,9 @@ jobs:
         run: |
           cargo build --release -p turnbuckle-server -p turnbuckle-agent -p turnbuckle-tray
           cargo build --release --target x86_64-pc-windows-gnu -p turnbuckle-agent -p turnbuckle-tray
+          python3 scripts/verify_pe_headers.py \
+            --agent target/x86_64-pc-windows-gnu/release/turnbuckle-agent.exe \
+            --tray target/x86_64-pc-windows-gnu/release/turnbuckle-tray.exe
 
   web-ui:
     name: Web UI Typecheck & Production Build

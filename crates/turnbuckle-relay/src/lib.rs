@@ -329,12 +329,23 @@ fn rustls_pemfile_certs(reader: &mut std::io::Cursor<Vec<u8>>) -> Result<Vec<Cer
 
 fn rustls_pemfile_key(reader: &mut std::io::Cursor<Vec<u8>>) -> Result<PrivateKeyDer<'static>> {
     let text = String::from_utf8(reader.get_ref().clone())?;
-    if let Some(block) = text.split("-----BEGIN PRIVATE KEY-----").nth(1) {
-        if let Some(body) = block.split("-----END PRIVATE KEY-----").next() {
-            let b64: String = body.lines().map(str::trim).collect();
-            let der = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64)?;
-            return Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)));
+    let mut collecting = false;
+    let mut b64 = String::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with("-----BEGIN ") && line.ends_with("PRIVATE KEY-----") {
+            collecting = true;
+            continue;
         }
+        if line.starts_with("-----END ") && line.ends_with("PRIVATE KEY-----") {
+            break;
+        }
+        if collecting {
+            b64.push_str(line);
+        }
+    }
+    if !b64.is_empty() {
+        let der = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64)?;
+        return Ok(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)));
     }
     anyhow::bail!("No PKCS#8 private key found in PEM")
 }
