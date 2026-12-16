@@ -188,8 +188,8 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
         <div className="flex items-center gap-4 mb-6">
           <img src="/branding/logo.png" alt="Logo" className="w-12 h-12 object-contain" />
           <div>
-            <h1 className="text-2xl font-bold tracking-tight">{appName} — Initial Setup (OOBE)</h1>
-            <p className="text-sm opacity-75">Step {step} of 5 · Guided production hardening & self-test suite</p>
+            <h1 className="text-2xl font-bold tracking-tight">Welcome to {appName} Setup</h1>
+            <p className="text-sm opacity-75">Step {step} of 5 · Guided initial configuration & connectivity checks</p>
           </div>
         </div>
 
@@ -325,10 +325,10 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
                 checked={relay.wss_relay_enabled}
                 onChange={(e) => setRelay({ ...relay, wss_relay_enabled: e.target.checked })}
               />
-              Enable DERP-style HTTPS/WSS fallback relay (`/ws/relay` over 443)
+              Enable HTTPS WebSocket fallback relay (port 443)
             </label>
             <button onClick={runRelaySelfTest} disabled={busy} className="px-4 py-2 rounded-lg tb-btn-primary text-sm font-medium">
-              {busy ? 'Probing...' : 'Bind Ports & Run Live Relay Self-Tests'}
+              {busy ? 'Testing...' : 'Test Relay Connectivity'}
             </button>
             {relayTest && (
               <div className="space-y-2 mt-2">
@@ -445,7 +445,7 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
               disabled={busy || adminPassword.length < 8}
               className="px-6 py-2 rounded-lg tb-btn-primary text-sm font-semibold disabled:opacity-40"
             >
-              {busy ? 'Finalizing...' : 'Complete Turnbuckle Setup'}
+              {busy ? 'Finalizing...' : `Finish ${appName} Setup`}
             </button>
           )}
         </div>

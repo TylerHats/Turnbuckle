@@ -110,11 +110,11 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
   const tabs = [
     { id: 'devices', label: 'Topology & Devices', icon: Network },
     { id: 'users', label: 'Users & Roles', icon: Users },
-    { id: 'tokens', label: 'Pre-Keyed Installers', icon: Ticket },
+    { id: 'tokens', label: 'Deployment Tokens', icon: Ticket },
     { id: 'session', label: 'Session & Re-Auth', icon: Clock },
     { id: 'dns', label: 'Smart DNS & Bypass', icon: Globe },
     { id: 'modules', label: 'Enterprise Modules', icon: Sliders },
-    { id: 'zt', label: 'Zero-Trust, FQDN & JIT', icon: ShieldAlert },
+    { id: 'zt', label: 'Zero-Trust & Apps', icon: ShieldAlert },
     { id: 'audit', label: 'Audit Log', icon: FileCheck2 }
   ] as const;
 
@@ -295,13 +295,13 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
       {tab === 'tokens' && (
         <div className="tb-glass rounded-2xl p-6 space-y-5">
           <div>
-            <h3 className="font-semibold">Generate Pre-Keyed Enrollment Installer</h3>
-            <p className="text-xs opacity-70">Leave "Bind to Specific User" blank to create a Floating Empty User Slot installer (syncs branding/ports/updates with zero network access until login).</p>
+            <h3 className="font-semibold">Generate Pre-Configured Installer Link</h3>
+            <p className="text-xs opacity-70">Leave "Bind to Specific User" blank to create an unassigned installer package that requires user sign-in before granting network access.</p>
           </div>
           <form onSubmit={createToken} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <input className="tb-input" value={tokLabel} onChange={(e) => setTokLabel(e.target.value)} placeholder="Label (e.g. Lab Workstations)" />
             <select className="tb-input" value={tokBoundUser} onChange={(e) => setTokBoundUser(e.target.value)}>
-              <option value="">Floating Empty User Slot (Login Required)</option>
+              <option value="">Unassigned Device Slot (User Sign-In Required)</option>
               {users.map((u) => <option key={u.user.id} value={u.user.id}>Bind to {u.user.email}</option>)}
             </select>
             <input type="number" className="tb-input" value={tokMaxUses} onChange={(e) => setTokMaxUses(Number(e.target.value))} min={0} placeholder="Max Uses (0 = unlimited)" />
@@ -359,7 +359,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
               >
                 <option value="rolling_window">Rolling Inactivity Window (Workday friendly)</option>
                 <option value="fixed">Fixed Max Lifetime</option>
-                <option value="always_on">Always-On (Tailscale-style, no re-auth)</option>
+                <option value="always_on">Always-On (No periodic re-authentication)</option>
               </select>
             </div>
             <div>
@@ -480,13 +480,13 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
             {([
               ['zero_trust_acls', 'Zero-Trust Micro-Segmentation ACLs (off = flat Standard VPN)'],
-              ['fqdn_app_resources', 'Twingate-Style FQDN / App Resources'],
+              ['fqdn_app_resources', 'Private App & Domain Resources'],
               ['ha_escape_failover', 'HA Escape Endpoint Primary/Fallback Failover'],
               ['device_posture_checks', 'Device Posture Checks & Quarantine'],
               ['trusted_network_auto_pause', 'Trusted-Network Auto-Pause & Kill Switch'],
               ['internal_mesh_dns', 'Internal Mesh Private DNS (*.turnbuckle.internal)'],
               ['jit_temporary_access', 'Just-In-Time (JIT) Temporary Access Workflow'],
-              ['standard_wg_config_export', 'Standard WireGuard .conf & QR Code Export'],
+              ['standard_wg_config_export', 'Manual WireGuard Config & QR Export'],
               ['audit_logs_siem_alerts', 'Tenant Audit Logs & SIEM Alerts'],
               ['self_service_password_reset', 'Self-Service Email Password Resets']
             ] as const).map(([key, label]) => (
@@ -507,7 +507,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
       {tab === 'zt' && (
         <div className="space-y-5">
           <div className="tb-glass rounded-2xl p-6 space-y-3">
-            <h3 className="font-semibold">Twingate-Style FQDN / App Resources</h3>
+            <h3 className="font-semibold">Private App & Domain Resources</h3>
             <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
               <input className="tb-input" placeholder="App Name" value={fqdnName} onChange={(e) => setFqdnName(e.target.value)} />
               <input className="tb-input" placeholder="app.corp.local" value={fqdnPattern} onChange={(e) => setFqdnPattern(e.target.value)} />

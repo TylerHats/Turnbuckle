@@ -10,6 +10,15 @@ interface Props {
   onRefreshMe: () => void;
 }
 
+const DEVICE_STATE_LABELS: Record<string, string> = {
+  active: 'Active',
+  floating_unassigned: 'Awaiting Sign-In',
+  paused_reauth: 'Sign-In Required',
+  pending_approval: 'Pending Approval',
+  paused_posture: 'Compliance Check Required',
+  revoked: 'Revoked'
+};
+
 export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, onRefreshMe }) => {
   const [devices, setDevices] = useState<{ device: DeviceRecord; online: boolean }[]>([]);
   const [selectedTenant, setSelectedTenant] = useState(memberships[0]?.tenant_id || '');
@@ -134,9 +143,9 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="tb-glass rounded-2xl p-6">
-          <h2 className="text-lg font-semibold flex items-center gap-2 mb-4"><Laptop className="w-5 h-5 text-sky-400" /> My VPN Endpoints</h2>
+          <h2 className="text-lg font-semibold flex items-center gap-2 mb-4"><Laptop className="w-5 h-5 text-sky-400" /> My Devices</h2>
           {devices.length === 0 ? (
-            <p className="text-sm opacity-70">No endpoints enrolled under your account yet. Download the client to connect.</p>
+            <p className="text-sm opacity-70">No devices signed in under your account yet. Download and sign in with the client app to connect.</p>
           ) : (
             <div className="space-y-3">
               {devices.map(({ device, online }) => (
@@ -145,7 +154,7 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
                     <div className="font-medium flex items-center gap-2">
                       <span className={`w-2.5 h-2.5 rounded-full ${online ? 'bg-emerald-400' : 'bg-slate-400'}`} />
                       {device.name}
-                      <span className="text-[11px] px-2 py-0.5 rounded bg-sky-500/15 text-sky-400">{device.state}</span>
+                      <span className="text-[11px] px-2 py-0.5 rounded bg-sky-500/15 text-sky-400">{DEVICE_STATE_LABELS[device.state] || device.state}</span>
                     </div>
                     <div className="text-xs opacity-70 mt-1 font-mono">
                       {device.overlay_ip} · {device.os}/{device.arch} · v{device.agent_version}
@@ -159,7 +168,7 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
 
         <div className="tb-glass rounded-2xl p-6 space-y-4">
           <div className="flex items-center justify-between">
-            <h2 className="text-lg font-semibold flex items-center gap-2"><QrCode className="w-5 h-5 text-sky-400" /> Standard WireGuard Config & QR</h2>
+            <h2 className="text-lg font-semibold flex items-center gap-2"><QrCode className="w-5 h-5 text-sky-400" /> Manual WireGuard Setup</h2>
             {memberships.length > 0 && (
               <select className="tb-input max-w-[180px]" value={selectedTenant} onChange={(e) => setSelectedTenant(e.target.value)}>
                 {memberships.map((m) => <option key={m.tenant_id} value={m.tenant_id}>{m.tenant_name}</option>)}
@@ -170,7 +179,7 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
             <input className="tb-input" value={wgName} onChange={(e) => setWgName(e.target.value)} placeholder="Profile name (e.g. iPhone 16)" />
             <label className="flex items-center gap-2 text-xs">
               <input type="checkbox" checked={wgFullTunnel} onChange={(e) => setWgFullTunnel(e.target.checked)} />
-              Full Tunnel (0.0.0.0/0) instead of split overlay CIDR
+              Route all internet traffic through VPN (Full Tunnel)
             </label>
             <button type="submit" className="px-4 py-2 rounded-lg tb-btn-primary text-sm font-medium">Generate WireGuard Profile</button>
           </form>
@@ -203,7 +212,7 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="tb-glass rounded-2xl p-6 space-y-4">
-          <h2 className="text-lg font-semibold flex items-center gap-2"><Shield className="w-5 h-5 text-sky-400" /> MFA: Passkeys, Hardware Keys & TOTP</h2>
+          <h2 className="text-lg font-semibold flex items-center gap-2"><Shield className="w-5 h-5 text-sky-400" /> Two-Factor Authentication</h2>
           <div className="flex gap-2">
             <input className="tb-input" value={passkeyLabel} onChange={(e) => setPasskeyLabel(e.target.value)} placeholder="Key label" />
             <button onClick={enrollPasskey} className="px-4 py-2 rounded-lg tb-btn-primary text-sm font-medium whitespace-nowrap flex items-center gap-1.5">
@@ -244,7 +253,7 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
         </div>
 
         <div className="tb-glass rounded-2xl p-6 space-y-4">
-          <h2 className="text-lg font-semibold flex items-center gap-2"><Clock className="w-5 h-5 text-sky-400" /> Request JIT Temporary Access & Active Sessions</h2>
+          <h2 className="text-lg font-semibold flex items-center gap-2"><Clock className="w-5 h-5 text-sky-400" /> Temporary Access & Active Sessions</h2>
           {resources.length > 0 && devices.length > 0 ? (
             <form onSubmit={submitJit} className="space-y-3">
               <div className="grid grid-cols-2 gap-2">
@@ -262,7 +271,7 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
               <button type="submit" className="px-4 py-2 rounded-lg tb-btn-primary text-sm font-medium">Request Temporary Access</button>
             </form>
           ) : (
-            <p className="text-xs opacity-70">No FQDN resources or active devices available for JIT access in this tenant.</p>
+            <p className="text-xs opacity-70">No private app resources or active devices are available for temporary access in this workspace.</p>
           )}
           <div className="pt-3 border-t border-slate-500/20 space-y-2">
             <div className="text-xs font-semibold opacity-75">Active Web Sessions</div>

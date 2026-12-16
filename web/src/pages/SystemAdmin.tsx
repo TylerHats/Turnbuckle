@@ -81,13 +81,13 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
     { id: 'tenants', label: 'Tenants', icon: Building2 },
     { id: 'bridges', label: 'Cross-Tenant Bridges', icon: GitMerge },
     { id: 'relay', label: 'STUN/TURN/Relay', icon: Radio },
-    { id: 'safety', label: 'Download Safety', icon: ShieldCheck },
-    { id: 'branding', label: 'White-Label Branding', icon: Palette },
+    { id: 'safety', label: 'Download Protection', icon: ShieldCheck },
+    { id: 'branding', label: 'Branding & Appearance', icon: Palette },
     { id: 'smtp', label: 'SMTP Mailer', icon: Mail },
     { id: 'signing', label: 'Windows Signing API', icon: FileSignature },
     { id: 'backups', label: 'Encrypted Backups', icon: HardDrive },
-    { id: 'updates', label: 'Updates & Agent Slots', icon: RefreshCw },
-    { id: 'oidc', label: 'OIDC / Authentik', icon: KeyRound },
+    { id: 'updates', label: 'Updates & Client Packages', icon: RefreshCw },
+    { id: 'oidc', label: 'Single Sign-On (OIDC)', icon: KeyRound },
     { id: 'audit', label: 'Audit Chain & SIEM', icon: Activity }
   ] as const;
 
@@ -217,10 +217,10 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
 
       {tab === 'safety' && (
         <div className="tb-glass rounded-2xl p-6 space-y-4">
-          <h3 className="font-semibold">Public Download Safety Nets</h3>
+          <h3 className="font-semibold">Public Download Protection</h3>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
             <label className="flex items-center gap-2"><input type="checkbox" checked={safety.public_downloads_enabled} onChange={(e) => setOverview({ ...overview, download_safety: { ...safety, public_downloads_enabled: e.target.checked } })} /> Public Downloads Enabled</label>
-            <label className="flex items-center gap-2"><input type="checkbox" checked={safety.require_altcha_pow} onChange={(e) => setOverview({ ...overview, download_safety: { ...safety, require_altcha_pow: e.target.checked } })} /> Require Self-Hosted ALTCHA PoW</label>
+            <label className="flex items-center gap-2"><input type="checkbox" checked={safety.require_altcha_pow} onChange={(e) => setOverview({ ...overview, download_safety: { ...safety, require_altcha_pow: e.target.checked } })} /> Enable Automated Bot Protection</label>
             <label className="flex items-center gap-2"><input type="checkbox" checked={safety.require_access_pin} onChange={(e) => setOverview({ ...overview, download_safety: { ...safety, require_access_pin: e.target.checked } })} /> Require Download Access PIN</label>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -237,7 +237,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
               <input className="tb-input" value={safety.turnstile_secret_key} onChange={(e) => setOverview({ ...overview, download_safety: { ...safety, turnstile_secret_key: e.target.value } })} />
             </div>
           </div>
-          <button onClick={async () => { await apiFetch('/admin/download-safety', { method: 'PUT', body: JSON.stringify(overview.download_safety) }); setMsg('Download safety nets updated.'); }} className="px-4 py-2 rounded-lg tb-btn-primary text-sm">Save Safety Nets</button>
+          <button onClick={async () => { await apiFetch('/admin/download-safety', { method: 'PUT', body: JSON.stringify(overview.download_safety) }); setMsg('Download protection settings updated.'); }} className="px-4 py-2 rounded-lg tb-btn-primary text-sm">Save Protection Settings</button>
         </div>
       )}
 
@@ -420,7 +420,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
             {slots.map((s) => (
               <div key={s.slot_key} className="p-2.5 rounded-lg border border-slate-500/20 flex items-center justify-between text-xs">
                 <span>{s.os}/{s.arch} · v{s.version} {s.signed_pe ? '· Signed PE' : ''}</span>
-                <button onClick={() => apiFetch(`/admin/agent-slots/${s.os}/${s.arch}/rollback`, { method: 'POST' }).then(loadAll)} className="text-amber-400 hover:underline">Rollback .prev</button>
+                <button onClick={() => apiFetch(`/admin/agent-slots/${s.os}/${s.arch}/rollback`, { method: 'POST' }).then(loadAll)} className="text-amber-400 hover:underline">Roll Back Previous</button>
               </div>
             ))}
           </div>
@@ -429,7 +429,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
 
       {tab === 'oidc' && (
         <div className="tb-glass rounded-2xl p-6 space-y-4">
-          <h3 className="font-semibold">OIDC Single Sign-On Providers (Authentik-Ready)</h3>
+          <h3 className="font-semibold">Single Sign-On (OIDC) Providers</h3>
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
             <input className="tb-input" placeholder="Name" value={oidcName} onChange={(e) => setOidcName(e.target.value)} />
             <input className="tb-input" placeholder="https://auth.example.com/application/o/turnbuckle/" value={oidcIssuer} onChange={(e) => setOidcIssuer(e.target.value)} />

@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { Download, ShieldCheck, ArrowLeft, Cpu } from 'lucide-react';
+import {
+  Download, ShieldCheck, ArrowLeft, Cpu, CheckCircle2, Sparkles, Copy, Check
+} from 'lucide-react';
 import { apiFetch, solveAltchaPow } from '../api';
 
 interface Props {
@@ -17,31 +19,117 @@ interface DownloadMeta {
   available_slots: { os: string; arch: string; version: string; sha256: string; signed_pe: boolean }[];
 }
 
+type TargetKey = 'windows/amd64' | 'macos/universal' | 'linux/amd64' | 'linux/arm64';
+
+interface DownloadTarget {
+  os: string;
+  arch: string;
+  key: TargetKey;
+  label: string;
+  ctaLabel: string;
+  subtitle: string;
+}
+
+const TARGETS: DownloadTarget[] = [
+  {
+    os: 'windows',
+    arch: 'amd64',
+    key: 'windows/amd64',
+    label: 'Windows (64-bit)',
+    ctaLabel: 'Download for Windows',
+    subtitle: 'Windows 10 & 11 desktop client'
+  },
+  {
+    os: 'macos',
+    arch: 'universal',
+    key: 'macos/universal',
+    label: 'macOS (Universal)',
+    ctaLabel: 'Download for macOS',
+    subtitle: 'Apple Silicon & Intel Macs'
+  },
+  {
+    os: 'linux',
+    arch: 'amd64',
+    key: 'linux/amd64',
+    label: 'Linux (x86_64)',
+    ctaLabel: 'Download for Linux',
+    subtitle: 'Debian, Ubuntu, Fedora & Arch'
+  },
+  {
+    os: 'linux',
+    arch: 'arm64',
+    key: 'linux/arm64',
+    label: 'Linux (ARM64)',
+    ctaLabel: 'Download for Linux ARM64',
+    subtitle: 'Raspberry Pi & ARM servers'
+  }
+];
+
+async function detectClientTarget(): Promise<TargetKey | null> {
+  const uaData = (navigator as any).userAgentData;
+  let platform = (uaData?.platform || navigator.platform || '').toLowerCase();
+  let arch = '';
+
+  if (uaData?.getHighEntropyValues) {
+    try {
+      const high = await uaData.getHighEntropyValues(['architecture', 'platform']);
+      if (high.architecture) arch = String(high.architecture).toLowerCase();
+      if (high.platform) platform = String(high.platform).toLowerCase();
+    } catch {
+      // Ignore userAgentData permission/availability failures
+    }
+  }
+
+  const ua = (navigator.userAgent || '').toLowerCase();
+  if (platform.includes('win') || ua.includes('windows')) return 'windows/amd64';
+  if (platform.includes('mac') || ua.includes('macintosh') || ua.includes('mac os x')) {
+    return 'macos/universal';
+  }
+  if (platform.includes('linux') || ua.includes('linux')) {
+    if (
+      arch.includes('arm') ||
+      platform.includes('aarch64') ||
+      platform.includes('arm') ||
+      ua.includes('aarch64') ||
+      ua.includes('arm64')
+    ) {
+      return 'linux/arm64';
+    }
+    return 'linux/amd64';
+  }
+  return null;
+}
+
 export const PublicDownloadPage: React.FC<Props> = ({ prekeyedToken, onBackToLogin }) => {
   const [meta, setMeta] = useState<DownloadMeta | null>(null);
   const [pin, setPin] = useState('');
   const [busyOs, setBusyOs] = useState<string | null>(null);
+  const [detectedKey, setDetectedKey] = useState<TargetKey | null>(null);
+  const [downloadedTarget, setDownloadedTarget] = useState<TargetKey | null>(null);
+  const [copiedCmd, setCopiedCmd] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     apiFetch<DownloadMeta>('/public/download/meta')
       .then(setMeta)
       .catch((e) => setError(e.message));
+    detectClientTarget().then(setDetectedKey);
   }, []);
 
-  const targets = [
-    { os: 'windows', arch: 'amd64', label: 'Windows (64-bit)', ext: '.exe / .ps1' },
-    { os: 'linux', arch: 'amd64', label: 'Linux (x86_64)', ext: '.deb / .sh' },
-    { os: 'linux', arch: 'arm64', label: 'Linux (ARM64)', ext: '.deb / .sh' },
-    { os: 'macos', arch: 'universal', label: 'macOS (Universal)', ext: '.pkg / .sh' }
-  ];
+  const orderedTargets = React.useMemo(() => {
+    if (!detectedKey) return TARGETS;
+    const primary = TARGETS.find((t) => t.key === detectedKey);
+    const rest = TARGETS.filter((t) => t.key !== detectedKey);
+    return primary ? [primary, ...rest] : TARGETS;
+  }, [detectedKey]);
 
-  async function startDownload(os: string, arch: string) {
+  async function startDownload(t: DownloadTarget) {
     setError(null);
-    setBusyOs(`${os}/${arch}`);
+    setBusyOs(t.key);
     try {
       if (prekeyedToken) {
-        window.location.href = `/api/public/download/prekeyed/${encodeURIComponent(prekeyedToken)}/${os}/${arch}`;
+        window.location.href = `/api/public/download/prekeyed/${encodeURIComponent(prekeyedToken)}/${t.os}/${t.arch}`;
+        setDownloadedTarget(t.key);
         return;
       }
       let altchaPayload = undefined;
@@ -56,7 +144,8 @@ export const PublicDownloadPage: React.FC<Props> = ({ prekeyedToken, onBackToLog
           access_pin: meta?.require_access_pin ? pin : undefined
         })
       });
-      window.location.href = `/api/public/download/file/${os}/${arch}?ticket=${encodeURIComponent(auth.ticket)}`;
+      window.location.href = `/api/public/download/file/${t.os}/${t.arch}?ticket=${encodeURIComponent(auth.ticket)}`;
+      setDownloadedTarget(t.key);
     } catch (err: any) {
       setError(err.message);
     } finally {
@@ -64,82 +153,187 @@ export const PublicDownloadPage: React.FC<Props> = ({ prekeyedToken, onBackToLog
     }
   }
 
+  const appName = meta?.branding.app_name || 'Turnbuckle';
+  const activeGuide = downloadedTarget ? TARGETS.find((t) => t.key === downloadedTarget) : null;
+  const linuxInstallCmd = 'chmod +x turnbuckle-agent-* && sudo install -m 0755 turnbuckle-agent-* /usr/local/bin/turnbuckle-agent';
+
   return (
     <div className="min-h-screen flex items-center justify-center p-6">
-      <div className="tb-glass rounded-2xl max-w-3xl w-full p-8 shadow-2xl">
-        <div className="flex items-center justify-between mb-6">
+      <div className="tb-glass rounded-2xl max-w-3xl w-full p-8 shadow-2xl space-y-6">
+        <div className="flex items-center justify-between gap-4">
           <div className="flex items-center gap-3">
-            <img src={meta?.branding.logo_url || '/branding/logo.png'} alt="Logo" className="w-12 h-12 object-contain" />
+            <img src={meta?.branding.logo_url || '/branding/logo.png'} alt={appName} className="w-12 h-12 object-contain" />
             <div>
-              <h1 className="text-2xl font-bold">{meta?.branding.app_name || 'Turnbuckle'} Endpoint Downloads</h1>
+              <h1 className="text-2xl font-bold">Download {appName}</h1>
               <p className="text-xs opacity-75">
                 {prekeyedToken
-                  ? 'Pre-keyed deployment package (zero tunnel access until user/admin activation)'
-                  : 'Generic branded installer — zero tenant secrets embedded; sign in after installation'}
+                  ? 'Pre-configured organization installer — sign in after installation to connect.'
+                  : 'Install the VPN client on your device, then sign in with your account to connect.'}
               </p>
             </div>
           </div>
           {onBackToLogin && (
-            <button onClick={onBackToLogin} className="text-xs flex items-center gap-1 opacity-75 hover:opacity-100">
+            <button onClick={onBackToLogin} className="text-xs flex items-center gap-1 opacity-75 hover:opacity-100 whitespace-nowrap">
               <ArrowLeft className="w-4 h-4" /> Sign In
             </button>
           )}
         </div>
 
-        {error && <div className="mb-4 p-3 rounded-lg bg-red-500/15 border border-red-500/40 text-red-400 text-sm">{error}</div>}
+        {error && <div className="p-3 rounded-lg bg-red-500/15 border border-red-500/40 text-red-400 text-sm">{error}</div>}
 
         {meta && !meta.enabled && !prekeyedToken ? (
           <div className="p-6 rounded-xl border border-amber-500/40 bg-amber-500/10 text-sm">
-            Public downloads are disabled by the administrator. Request a pre-keyed enrollment link from your IT team.
+            Public downloads are disabled by your administrator. Request an enrollment link from your IT team.
           </div>
         ) : (
           <div className="space-y-6">
             {!prekeyedToken && meta?.require_access_pin && (
               <div>
-                <label className="block text-xs font-medium mb-1">Organization Download Access PIN</label>
-                <input className="tb-input max-w-xs" type="password" value={pin} onChange={(e) => setPin(e.target.value)} placeholder="Enter PIN" />
+                <label className="block text-xs font-medium mb-1">Organization Access PIN</label>
+                <input
+                  className="tb-input max-w-xs"
+                  type="password"
+                  value={pin}
+                  onChange={(e) => setPin(e.target.value)}
+                  placeholder="Enter access PIN"
+                />
               </div>
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {targets.map((t) => {
+              {orderedTargets.map((t) => {
                 const slot = meta?.available_slots.find((s) => s.os === t.os && s.arch === t.arch);
-                const key = `${t.os}/${t.arch}`;
+                const isDetected = detectedKey === t.key;
                 return (
-                  <div key={key} className="p-5 rounded-xl border border-slate-500/20 flex flex-col justify-between gap-4">
+                  <div
+                    key={t.key}
+                    className={`p-5 rounded-xl border flex flex-col justify-between gap-4 transition ${
+                      isDetected
+                        ? 'border-sky-500/70 bg-sky-500/5 ring-2 ring-sky-500/25 shadow-lg'
+                        : 'border-slate-500/20'
+                    }`}
+                  >
                     <div>
-                      <div className="flex items-center justify-between">
-                        <div className="font-semibold flex items-center gap-2"><Cpu className="w-4 h-4 text-sky-400" /> {t.label}</div>
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-400">{slot ? `v${slot.version}` : 'Bootstrap'}</span>
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="space-y-1">
+                          <div className="font-semibold flex items-center gap-2">
+                            <Cpu className="w-4 h-4 text-sky-400 shrink-0" />
+                            <span>{t.label}</span>
+                          </div>
+                          <div className="text-xs opacity-70">{t.subtitle}</div>
+                        </div>
+                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-400 shrink-0">
+                          {slot ? `v${slot.version}` : 'Installer'}
+                        </span>
                       </div>
-                      {slot?.signed_pe && (
-                        <div className="text-xs text-emerald-400 flex items-center gap-1 mt-1.5">
-                          <ShieldCheck className="w-3.5 h-3.5" /> EV Authenticode Signed
+
+                      {isDetected && (
+                        <div className="inline-flex items-center gap-1 mt-2.5 text-[11px] font-medium px-2.5 py-0.5 rounded-full bg-sky-500/15 text-sky-500 dark:text-sky-300">
+                          <Sparkles className="w-3 h-3" /> Recommended for your device
                         </div>
                       )}
-                      {slot?.sha256 && (
-                        <div className="text-[10px] font-mono opacity-60 mt-2 truncate" title={slot.sha256}>
-                          SHA256: {slot.sha256}
+
+                      {slot?.signed_pe && (
+                        <div className="text-xs text-emerald-500 dark:text-emerald-400 flex items-center gap-1 mt-2">
+                          <ShieldCheck className="w-3.5 h-3.5" /> Verified Signature
                         </div>
+                      )}
+
+                      {slot?.sha256 && (
+                        <details className="mt-2.5 text-[11px] opacity-70">
+                          <summary className="cursor-pointer hover:opacity-100 select-none">Verify SHA-256 checksum</summary>
+                          <div className="mt-1 font-mono text-[10px] break-all select-all p-2 rounded bg-slate-500/10">
+                            {slot.sha256}
+                          </div>
+                        </details>
                       )}
                     </div>
+
                     <button
-                      onClick={() => startDownload(t.os, t.arch)}
-                      disabled={busyOs === key}
-                      className="w-full py-2 rounded-lg tb-btn-primary text-sm font-medium flex items-center justify-center gap-2"
+                      onClick={() => startDownload(t)}
+                      disabled={busyOs === t.key}
+                      className="w-full py-2.5 px-3 rounded-lg tb-btn-primary text-sm font-medium flex items-center justify-center gap-2"
                     >
                       <Download className="w-4 h-4" />
-                      {busyOs === key ? 'Verifying & Preparing...' : `Download (${t.ext})`}
+                      {busyOs === t.key ? 'Preparing download...' : isDetected ? t.ctaLabel : `Download ${t.label}`}
                     </button>
                   </div>
                 );
               })}
             </div>
 
-            {!prekeyedToken && meta?.require_altcha_pow && (
-              <p className="text-xs opacity-65 flex items-center gap-1.5">
-                <ShieldCheck className="w-4 h-4 text-emerald-400" /> Protected by self-hosted Proof-of-Work & rate limiting (zero third-party tracking).
-              </p>
+            {activeGuide && (
+              <div className="p-5 rounded-xl border border-emerald-500/35 bg-emerald-500/5 space-y-3" data-testid="post-download-guide">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="font-semibold text-sm flex items-center gap-2 text-emerald-600 dark:text-emerald-400">
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                    Next Steps to Connect on {activeGuide.label}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 text-[11px]">
+                    {TARGETS.map((opt) => (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => setDownloadedTarget(opt.key)}
+                        className={`px-2 py-0.5 rounded border ${
+                          activeGuide.key === opt.key
+                            ? 'border-emerald-500/60 bg-emerald-500/15 font-medium'
+                            : 'border-slate-500/25 opacity-70 hover:opacity-100'
+                        }`}
+                      >
+                        {opt.os === 'windows' ? 'Windows' : opt.os === 'macos' ? 'macOS' : opt.arch === 'arm64' ? 'Linux ARM64' : 'Linux'}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {activeGuide.os === 'windows' && (
+                  <ol className="list-decimal list-inside space-y-1.5 text-xs opacity-90">
+                    <li>Open the downloaded <strong>{appName}</strong> installer from your Downloads folder and approve any security prompt if shown.</li>
+                    <li>Look for the <strong>{appName}</strong> icon in the Windows system tray (near the clock in the bottom-right corner).</li>
+                    <li>Right-click the tray icon, choose <strong>Sign In / Re-Authenticate</strong>, and complete login in your browser to connect.</li>
+                  </ol>
+                )}
+
+                {activeGuide.os === 'macos' && (
+                  <ol className="list-decimal list-inside space-y-1.5 text-xs opacity-90">
+                    <li>Double-click the downloaded <code>.pkg</code> installer and follow the macOS Setup Assistant steps.</li>
+                    <li>Open <strong>{appName}</strong> from Applications or look for the ribbon icon in your top macOS menu bar.</li>
+                    <li>Click <strong>Sign In / Re-Authenticate</strong> in the menu bar item to activate your VPN session.</li>
+                  </ol>
+                )}
+
+                {activeGuide.os === 'linux' && (
+                  <div className="space-y-2 text-xs opacity-90">
+                    <ol className="list-decimal list-inside space-y-1.5">
+                      <li>Make the downloaded binary executable and install it to your system path:</li>
+                    </ol>
+                    <div className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-slate-900 text-slate-100 font-mono text-[11px]">
+                      <code className="overflow-x-auto whitespace-nowrap">{linuxInstallCmd}</code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(linuxInstallCmd);
+                          setCopiedCmd(true);
+                          setTimeout(() => setCopiedCmd(false), 2000);
+                        }}
+                        className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 shrink-0"
+                      >
+                        {copiedCmd ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                        {copiedCmd ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                    <ol className="list-decimal list-inside space-y-1.5" start={2}>
+                      <li>
+                        {prekeyedToken
+                          ? <>Run <code>sudo turnbuckle-agent login</code> (your pre-configured server URL is already embedded).</>
+                          : <>Enroll and sign in with <code>sudo turnbuckle-agent enroll --server {window.location.origin}</code> followed by <code>sudo turnbuckle-agent login</code>.</>}
+                      </li>
+                      <li>Start the background service with <code>sudo turnbuckle-agent service</code> and optionally launch <code>turnbuckle-tray</code> on desktop environments.</li>
+                    </ol>
+                  </div>
+                )}
+              </div>
             )}
           </div>
         )}

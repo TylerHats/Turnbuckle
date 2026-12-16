@@ -283,18 +283,23 @@ mod windows_tray {
     use std::ptr::{null, null_mut};
     use std::sync::OnceLock;
     use windows_sys::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BITMAPINFO,
+        BITMAPV5HEADER, BI_BITFIELDS, DIB_RGB_COLORS, HBITMAP,
+    };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     use windows_sys::Win32::UI::Shell::{
         Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
         NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+        AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
         DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW,
         PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-        TranslateMessage, HICON, IDI_APPLICATION, LR_DEFAULTCOLOR, MF_GRAYED, MF_POPUP,
-        MF_SEPARATOR, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
-        WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+        TranslateMessage, HICON, ICONINFO, IDI_APPLICATION, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+        MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND, WM_DESTROY,
+        WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
     };
 
     const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -323,8 +328,95 @@ mod windows_tray {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    fn is_windows_taskbar_light() -> bool {
+        let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let valname = to_wide("SystemUsesLightTheme");
+        let mut val: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        unsafe {
+            let rc = RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                valname.as_ptr(),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&mut val as *mut u32).cast(),
+                &mut size,
+            );
+            rc == 0 && val != 0
+        }
+    }
+
+    fn hicon_from_png_bytes(png_bytes: &[u8]) -> HICON {
+        let Ok(img) = image::load_from_memory(png_bytes) else {
+            return null_mut();
+        };
+        let rgba = img
+            .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+            .to_rgba8();
+
+        unsafe {
+            let mut bi: BITMAPV5HEADER = std::mem::zeroed();
+            bi.bV5Size = std::mem::size_of::<BITMAPV5HEADER>() as u32;
+            bi.bV5Width = 32;
+            bi.bV5Height = -32; // Top-down DIB
+            bi.bV5Planes = 1;
+            bi.bV5BitCount = 32;
+            bi.bV5Compression = BI_BITFIELDS;
+            bi.bV5RedMask = 0x00FF_0000;
+            bi.bV5GreenMask = 0x0000_FF00;
+            bi.bV5BlueMask = 0x0000_00FF;
+            bi.bV5AlphaMask = 0xFF00_0000;
+            bi.bV5CSType = 0x7352_4742; // LCS_sRGB
+            bi.bV5Intent = 4;
+
+            let hdc = GetDC(null_mut());
+            let mut bits_ptr: *mut core::ffi::c_void = null_mut();
+            let hbm_color: HBITMAP = CreateDIBSection(
+                hdc,
+                (&bi as *const BITMAPV5HEADER).cast::<BITMAPINFO>(),
+                DIB_RGB_COLORS,
+                &mut bits_ptr,
+                null_mut(),
+                0,
+            );
+            ReleaseDC(null_mut(), hdc);
+            if hbm_color.is_null() || bits_ptr.is_null() {
+                return null_mut();
+            }
+
+            let dst = std::slice::from_raw_parts_mut(bits_ptr.cast::<u8>(), 32 * 32 * 4);
+            for (i, px) in rgba.pixels().enumerate() {
+                dst[i * 4] = px[2];     // B
+                dst[i * 4 + 1] = px[1]; // G
+                dst[i * 4 + 2] = px[0]; // R
+                dst[i * 4 + 3] = px[3]; // A
+            }
+
+            let mask_bits = [0u8; 32 * 4];
+            let hbm_mask: HBITMAP = CreateBitmap(32, 32, 1, 1, mask_bits.as_ptr().cast());
+            let ii = ICONINFO {
+                fIcon: 1,
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: hbm_mask,
+                hbmColor: hbm_color,
+            };
+            let hicon = CreateIconIndirect(&ii);
+            DeleteObject(hbm_color.cast());
+            if !hbm_mask.is_null() {
+                DeleteObject(hbm_mask.cast());
+            }
+            hicon
+        }
+    }
+
     fn load_hicon(hinst: HMODULE, state: &WinTrayState, theme: ThemeMode) -> HICON {
-        let dark_panel = !matches!(theme, ThemeMode::Light);
+        let dark_panel = match theme {
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+            ThemeMode::System => !is_windows_taskbar_light(),
+        };
         let custom_path = state.state_dir.join("branding").join(if dark_panel {
             "tray-dark.png"
         } else {
@@ -337,19 +429,11 @@ mod windows_tray {
                 DEFAULT_TRAY_LIGHT_PNG.to_vec()
             }
         });
+        let dib_icon = hicon_from_png_bytes(&png_bytes);
+        if !dib_icon.is_null() {
+            return dib_icon;
+        }
         unsafe {
-            let png_icon = CreateIconFromResourceEx(
-                png_bytes.as_ptr(),
-                png_bytes.len() as u32,
-                1,
-                0x00030000,
-                32,
-                32,
-                LR_DEFAULTCOLOR,
-            );
-            if !png_icon.is_null() {
-                return png_icon;
-            }
             let res_icon = LoadIconW(hinst, 1usize as *const u16);
             if !res_icon.is_null() {
                 return res_icon;
@@ -643,7 +727,10 @@ mod windows_tray {
             let tip_w = to_wide(&init_tip);
             let copy_len = tip_w.len().min(nid.szTip.len());
             nid.szTip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
-            Shell_NotifyIconW(NIM_ADD, &nid);
+            let added = Shell_NotifyIconW(NIM_ADD, &nid);
+            if added == 0 {
+                tracing::warn!("Shell_NotifyIconW(NIM_ADD) failed");
+            }
 
             let hwnd_raw = hwnd as isize;
             rt.spawn(async move {
@@ -672,6 +759,201 @@ mod windows_tray {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod macos_tray {
+    use super::*;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2_foundation::MainThreadMarker;
+    use std::collections::HashMap;
+    use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+    use tray_icon::{Icon, TrayIconBuilder};
+
+    #[derive(Clone)]
+    enum TrayAction {
+        Connect,
+        Disconnect,
+        StartLogin,
+        SwitchTenant(uuid::Uuid),
+        SelectExitNode(Option<uuid::Uuid>),
+        OpenPortal(String),
+        Quit,
+    }
+
+    fn load_macos_icon(state_dir: &PathBuf) -> Icon {
+        let custom_path = state_dir.join("branding").join("tray-light.png");
+        let bytes = std::fs::read(&custom_path).unwrap_or_else(|_| DEFAULT_TRAY_LIGHT_PNG.to_vec());
+        if let Ok(img) = image::load_from_memory(&bytes) {
+            let rgba = img
+                .resize_exact(36, 36, image::imageops::FilterType::Lanczos3)
+                .to_rgba8();
+            if let Ok(icon) = Icon::from_rgba(rgba.into_raw(), 36, 36) {
+                return icon;
+            }
+        }
+        Icon::from_rgba(vec![0, 0, 0, 255], 1, 1).expect("fallback 1x1 icon")
+    }
+
+    pub fn run(state_dir: PathBuf, rt: tokio::runtime::Runtime) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            tracing::error!("macOS tray must initialize on the main thread");
+            return;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+
+        let snap = rt
+            .block_on(send_ipc(&state_dir, AgentIpcRequest::GetStatus))
+            .ok()
+            .and_then(|r| r.snapshot);
+
+        let brand_name = snap
+            .as_ref()
+            .map(|s| s.branding.app_name.clone())
+            .unwrap_or_else(|| "Turnbuckle".to_string());
+        let tooltip = snap
+            .as_ref()
+            .map(|s| format!("{} — {}", s.branding.app_name, format_status_label(s)))
+            .unwrap_or_else(|| "Turnbuckle — Waiting for Agent".to_string());
+
+        let menu = Menu::new();
+        let mut actions: HashMap<MenuId, TrayAction> = HashMap::new();
+
+        let status_lbl = snap
+            .as_ref()
+            .map(|s| format!("{}: {}", s.branding.app_name, format_status_label(s)))
+            .unwrap_or_else(|| "Waiting for Turnbuckle Agent Daemon...".to_string());
+        let status_item = MenuItem::new(status_lbl, false, None);
+        let _ = menu.append(&status_item);
+        let _ = menu.append(&PredefinedMenuItem::separator());
+
+        if snap.as_ref().map(|s| s.tunnel_up).unwrap_or(false) {
+            let disc = MenuItem::new("Disconnect", true, None);
+            actions.insert(disc.id().clone(), TrayAction::Disconnect);
+            let _ = menu.append(&disc);
+        } else {
+            let conn = MenuItem::new("Connect", true, None);
+            actions.insert(conn.id().clone(), TrayAction::Connect);
+            let _ = menu.append(&conn);
+        }
+
+        let login = MenuItem::new("Sign In / Re-Authenticate", true, None);
+        actions.insert(login.id().clone(), TrayAction::StartLogin);
+        let _ = menu.append(&login);
+
+        if let Some(ref s) = snap {
+            if !s.available_tenants.is_empty() {
+                let sub = Submenu::new("Switch Tenant", true);
+                for t in &s.available_tenants {
+                    let lbl = if t.active {
+                        format!("● {}", t.tenant_name)
+                    } else {
+                        t.tenant_name.clone()
+                    };
+                    let item = MenuItem::new(lbl, true, None);
+                    actions.insert(item.id().clone(), TrayAction::SwitchTenant(t.tenant_id));
+                    let _ = sub.append(&item);
+                }
+                let _ = menu.append(&sub);
+            }
+            if !s.available_exit_nodes.is_empty() {
+                let sub = Submenu::new("Exit Node (Internet Redirect)", true);
+                let none_lbl = if s.selected_exit_node_id.is_none() {
+                    "● None (Direct Internet)"
+                } else {
+                    "None (Direct Internet)"
+                };
+                let none_item = MenuItem::new(none_lbl, true, None);
+                actions.insert(none_item.id().clone(), TrayAction::SelectExitNode(None));
+                let _ = sub.append(&none_item);
+                for ex in &s.available_exit_nodes {
+                    let sel = s.selected_exit_node_id == Some(ex.device_id);
+                    let lbl = if sel {
+                        format!("● {}", ex.name)
+                    } else {
+                        ex.name.clone()
+                    };
+                    let item = MenuItem::new(lbl, true, None);
+                    actions.insert(
+                        item.id().clone(),
+                        TrayAction::SelectExitNode(Some(ex.device_id)),
+                    );
+                    let _ = sub.append(&item);
+                }
+                let _ = menu.append(&sub);
+            }
+            let portal = MenuItem::new(format!("Open {brand_name} Portal"), true, None);
+            actions.insert(portal.id().clone(), TrayAction::OpenPortal(s.server_url.clone()));
+            let _ = menu.append(&portal);
+        }
+
+        let _ = menu.append(&PredefinedMenuItem::separator());
+        let quit = MenuItem::new("Quit Tray", true, None);
+        actions.insert(quit.id().clone(), TrayAction::Quit);
+        let _ = menu.append(&quit);
+
+        let icon = load_macos_icon(&state_dir);
+        let _tray = match TrayIconBuilder::new()
+            .with_icon(icon)
+            .with_icon_as_template(true)
+            .with_menu(Box::new(menu))
+            .with_tooltip(&tooltip)
+            .build()
+        {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::error!("Failed to initialize macOS NSStatusItem tray: {e}");
+                return;
+            }
+        };
+
+        let rt_handle = rt.handle().clone();
+        let sd = state_dir.clone();
+        std::thread::spawn(move || {
+            let rx = MenuEvent::receiver();
+            while let Ok(ev) = rx.recv() {
+                if let Some(act) = actions.get(&ev.id).cloned() {
+                    match act {
+                        TrayAction::Connect => {
+                            let s = sd.clone();
+                            rt_handle.spawn(async move {
+                                let _ = send_ipc(&s, AgentIpcRequest::Connect).await;
+                            });
+                        }
+                        TrayAction::Disconnect => {
+                            let s = sd.clone();
+                            rt_handle.spawn(async move {
+                                let _ = send_ipc(&s, AgentIpcRequest::Disconnect).await;
+                            });
+                        }
+                        TrayAction::StartLogin => {
+                            let s = sd.clone();
+                            rt_handle.spawn(async move {
+                                let _ = send_ipc(&s, AgentIpcRequest::StartLogin { tenant_slug: None }).await;
+                            });
+                        }
+                        TrayAction::SwitchTenant(tid) => {
+                            let s = sd.clone();
+                            rt_handle.spawn(async move {
+                                let _ = send_ipc(&s, AgentIpcRequest::SwitchTenant { tenant_id: tid }).await;
+                            });
+                        }
+                        TrayAction::SelectExitNode(eid) => {
+                            let s = sd.clone();
+                            rt_handle.spawn(async move {
+                                let _ = send_ipc(&s, AgentIpcRequest::SelectExitNode { device_id: eid }).await;
+                            });
+                        }
+                        TrayAction::OpenPortal(url) => open_url_in_browser(&url),
+                        TrayAction::Quit => std::process::exit(0),
+                    }
+                }
+            }
+        });
+
+        app.run();
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt().init();
     let args = Args::parse();
@@ -685,7 +967,10 @@ fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
     windows_tray::run(state_dir, rt);
 
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(target_os = "macos")]
+    macos_tray::run(state_dir, rt);
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         rt.block_on(async move {
             loop {

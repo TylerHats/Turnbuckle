@@ -18,11 +18,11 @@ export const DeviceAuthPage: React.FC<Props> = ({ memberships }) => {
     e.preventDefault();
     setError(null);
     try {
-      const res = await apiFetch<{ device_state: string }>('/auth/device/approve', {
+      await apiFetch('/auth/device/approve', {
         method: 'POST',
         body: JSON.stringify({ user_code: code, tenant_id: tenantId || undefined })
       });
-      setDone(`Device authorized (state: ${res.device_state}). You may return to your tray app or terminal.`);
+      setDone('Device approved! You can now return to the app or terminal.');
     } catch (err: any) {
       setError(err.message);
     }
@@ -30,9 +30,9 @@ export const DeviceAuthPage: React.FC<Props> = ({ memberships }) => {
 
   return (
     <div className="max-w-lg mx-auto mt-12 tb-glass rounded-2xl p-8">
-      <h2 className="text-xl font-bold mb-2">Authorize VPN Endpoint Session</h2>
+      <h2 className="text-xl font-bold mb-2">Approve Device Sign-In</h2>
       <p className="text-sm opacity-75 mb-6">
-        Verify the device code shown in your desktop tray app or headless CLI to activate tunnel access.
+        Confirm the code shown in your app or terminal to activate VPN access for this device.
       </p>
       {error && (
         <div className="mb-4 p-3 rounded-lg bg-red-500/15 border border-red-500/40 text-red-400 text-sm flex items-center gap-2">
@@ -62,7 +62,7 @@ export const DeviceAuthPage: React.FC<Props> = ({ memberships }) => {
             </div>
           )}
           <button type="submit" className="w-full py-2.5 rounded-lg tb-btn-primary font-semibold text-sm">
-            Approve & Activate Tunnel Session
+            Approve Device
           </button>
         </form>
       )}

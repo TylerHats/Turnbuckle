@@ -47,19 +47,22 @@ export const App: React.FC = () => {
       applyBrandingToDocument(b);
 
       if (h.oobe_completed) {
-        try {
-          const me = await apiFetch<{ user: UserRecord; memberships: TenantMembership[]; passkeys: any[] }>('/auth/me');
-          setUser(me.user);
-          setMemberships(me.memberships);
-          setPasskeys(me.passkeys || []);
-          if (!activeTenantId && me.memberships.length > 0) {
-            setActiveTenantId(me.memberships[0].tenant_id);
-          }
-          if (path.startsWith('/device-auth')) setView('device-auth');
-          else if (path.startsWith('/download')) setView('downloads');
-        } catch {
+        if (path.startsWith('/download')) {
           setUser(null);
-          if (path.startsWith('/download')) setView('downloads');
+          setView('downloads');
+        } else {
+          try {
+            const me = await apiFetch<{ user: UserRecord; memberships: TenantMembership[]; passkeys: any[] }>('/auth/me');
+            setUser(me.user);
+            setMemberships(me.memberships);
+            setPasskeys(me.passkeys || []);
+            if (!activeTenantId && me.memberships.length > 0) {
+              setActiveTenantId(me.memberships[0].tenant_id);
+            }
+            if (path.startsWith('/device-auth')) setView('device-auth');
+          } catch {
+            setUser(null);
+          }
         }
       }
     } finally {

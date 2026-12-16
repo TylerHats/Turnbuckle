@@ -50,7 +50,7 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
   async function handlePasskey() {
     setError(null);
     if (!email) {
-      setError('Enter your email address first to locate your Passkey / Hardware Key.');
+      setError('Enter your email address first to sign in with a Passkey or security key.');
       return;
     }
     try {
@@ -100,7 +100,7 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
             </div>
             {needTotp && (
               <div>
-                <label className="block text-xs font-medium mb-1">Authenticator TOTP or Recovery Code</label>
+                <label className="block text-xs font-medium mb-1">Verification Code (Authenticator or Recovery)</label>
                 <input className="tb-input" autoFocus value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="123456" />
               </div>
             )}
@@ -135,7 +135,7 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
               href={`/api/auth/oidc/start?provider_id=${encodeURIComponent(p.id)}`}
               className="w-full py-2 rounded-lg border border-sky-500/35 text-sm font-medium flex items-center justify-center gap-2 hover:bg-sky-500/10"
             >
-              <KeyRound className="w-4 h-4 text-sky-400" /> Continue with {p.name} (SSO)
+              <KeyRound className="w-4 h-4 text-sky-400" /> Continue with {p.name}
             </a>
           ))}
         </div>
@@ -145,7 +145,7 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
             {resetMode ? 'Back to Sign In' : 'Forgot password?'}
           </button>
           <button onClick={onGoDownloads} className="text-sky-400 hover:underline flex items-center gap-1 font-medium">
-            <Download className="w-3.5 h-3.5" /> Endpoint Downloads
+            <Download className="w-3.5 h-3.5" /> Download Client
           </button>
         </div>
       </div>
