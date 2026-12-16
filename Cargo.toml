@@ -37,7 +37,7 @@ ipnet = { version = "2.10", features = ["serde"] }
 # Crypto
 argon2 = "0.5"
 aes-gcm = "0.10"
-hkdf = "0.12"
+hkdf = "0.13"
 hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
