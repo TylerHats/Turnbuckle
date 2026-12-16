@@ -61,7 +61,7 @@ rcgen = "0.13"
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls-ring", "sqlite", "postgres", "chrono", "uuid", "json"] }
 
 # Auth & Mail & Archive
-webauthn-rs = { version = "0.5", features = ["danger-allow-state-serialisation"] }
+webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"] }
 ring = "0.17"
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 flate2 = "1.0"
