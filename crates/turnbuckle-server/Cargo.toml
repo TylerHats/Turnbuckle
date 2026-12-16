@@ -39,7 +39,7 @@ mime_guess.workspace = true
 clap.workspace = true
 aes-gcm.workspace = true
 time = "0.3"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2"] }
 turnbuckle-proto = { path = "../turnbuckle-proto" }
 turnbuckle-crypto = { path = "../turnbuckle-crypto" }
 turnbuckle-db = { path = "../turnbuckle-db" }

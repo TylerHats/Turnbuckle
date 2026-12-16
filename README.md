@@ -88,6 +88,38 @@ sudo ./install.sh
 
 ---
 
+## 📸 Interface & Cross-Platform Tray Tour
+
+Turnbuckle ships a white-label web control plane paired with native Windows, Linux, and macOS tray agents that dynamically inherit branding, colors, theme mode, and custom STUN/TURN/WSS ports over HTTPS.
+
+### First-Run OOBE, Downloads & Authentication
+
+| Guided OOBE & Proxy Self-Test | Public Downloads (OS Auto-Detected + Steps) |
+| :---: | :---: |
+| ![Turnbuckle OOBE Wizard](docs/screenshots/ui-oobe.png) | ![Turnbuckle Public Downloads](docs/screenshots/ui-downloads-detected.png) |
+
+### Tenant Self-Service, Console & System Administration
+
+| User Self-Service & Passkeys/MFA | Tenant Zero-Trust Modules & Devices | System Admin & Encrypted Backups |
+| :---: | :---: | :---: |
+| ![User Self-Service](docs/screenshots/ui-self-service.png) | ![Tenant Console](docs/screenshots/ui-tenant.png) | ![System Admin](docs/screenshots/ui-admin.png) |
+
+### OIDC Single Sign-On (Tested End-to-End with Authentik)
+
+> See the step-by-step [OIDC SSO & Authentik Guide](https://github.com/TylerHats/Turnbuckle/wiki/OIDC-SSO-and-Authentik) in the Wiki for full provider, group-mapping, and device-approval setup.
+
+| Turnbuckle SSO Login | Authentik Group Mapping Config | Device Sign-In Handoff |
+| :---: | :---: | :---: |
+| ![Turnbuckle Authentik Login](docs/screenshots/sso-login.png) | ![Authentik OIDC Configuration](docs/screenshots/sso-authentik-config.png) | ![Authentik Device Auth Approval](docs/screenshots/sso-device-auth.png) |
+
+### Native Desktop Tray Agents (Windows 11, Ubuntu GNOME, macOS Sonoma)
+
+| Windows 11 System Tray | Ubuntu 24.04 GNOME Indicator | macOS Sonoma Menu Bar |
+| :---: | :---: | :---: |
+| ![Windows 11 Tray](docs/screenshots/tray-windows.png) | ![Ubuntu 24.04 Tray](docs/screenshots/tray-ubuntu.png) | ![macOS Sonoma Tray](docs/screenshots/tray-macos.png) |
+
+---
+
 ## ⚙️ Environment Variables & Secrets
 
 | Variable | Default | Description |

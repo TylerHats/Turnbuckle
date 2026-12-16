@@ -19,7 +19,14 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const searchParams = new URLSearchParams(window.location.search);
+  const deviceCode = searchParams.get('code');
+
   useEffect(() => {
+    const oidcErr = new URLSearchParams(window.location.search).get('oidc_error');
+    if (oidcErr) {
+      setError(`Single Sign-On error: ${oidcErr}`);
+    }
     apiFetch<{ oidc_providers: { id: string; name: string }[] }>('/auth/providers')
       .then((r) => setOidcProviders(r.oidc_providers || []))
       .catch(() => {});
@@ -129,15 +136,20 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
             <Fingerprint className="w-4 h-4 text-sky-400" /> Sign In with Passkey / Hardware Key
           </button>
 
-          {oidcProviders.map((p) => (
-            <a
-              key={p.id}
-              href={`/api/auth/oidc/start?provider_id=${encodeURIComponent(p.id)}`}
-              className="w-full py-2 rounded-lg border border-sky-500/35 text-sm font-medium flex items-center justify-center gap-2 hover:bg-sky-500/10"
-            >
-              <KeyRound className="w-4 h-4 text-sky-400" /> Continue with {p.name}
-            </a>
-          ))}
+          {oidcProviders.map((p) => {
+            const ssoHref = deviceCode
+              ? `/api/auth/oidc/start?provider_id=${encodeURIComponent(p.id)}&device_user_code=${encodeURIComponent(deviceCode)}`
+              : `/api/auth/oidc/start?provider_id=${encodeURIComponent(p.id)}`;
+            return (
+              <a
+                key={p.id}
+                href={ssoHref}
+                className="w-full py-2 rounded-lg border border-sky-500/35 text-sm font-medium flex items-center justify-center gap-2 hover:bg-sky-500/10"
+              >
+                <KeyRound className="w-4 h-4 text-sky-400" /> Continue with {p.name}
+              </a>
+            );
+          })}
         </div>
 
         <div className="mt-6 pt-4 border-t border-slate-500/20 flex items-center justify-between text-xs">

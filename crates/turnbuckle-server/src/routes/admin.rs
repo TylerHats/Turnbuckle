@@ -572,7 +572,30 @@ pub async fn list_oidc_providers_admin(
     if !auth.has_system_perm(Permission::SystemOidcManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
-    Json(state.db.list_oidc_providers().await.unwrap_or_default()).into_response()
+    let list: Vec<serde_json::Value> = state
+        .db
+        .list_oidc_providers()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "issuer_url": p.issuer_url,
+                "client_id": p.client_id,
+                "client_secret_configured": !p.client_secret_enc.is_empty(),
+                "scopes": p.scopes,
+                "group_claim": p.group_claim,
+                "admin_group": p.admin_group,
+                "tenant_group_map": p.tenant_group_map,
+                "require_email_verified": p.require_email_verified,
+                "enabled": p.enabled,
+                "created_at": p.created_at,
+            })
+        })
+        .collect();
+    Json(list).into_response()
 }
 
 #[derive(Deserialize)]
@@ -637,7 +660,20 @@ pub async fn upsert_oidc_provider_admin(
         created_at: Utc::now(),
     };
     let _ = state.db.upsert_oidc_provider(&rec).await;
-    Json(rec).into_response()
+    Json(serde_json::json!({
+        "id": rec.id,
+        "name": rec.name,
+        "issuer_url": rec.issuer_url,
+        "client_id": rec.client_id,
+        "client_secret_configured": !rec.client_secret_enc.is_empty(),
+        "scopes": rec.scopes,
+        "group_claim": rec.group_claim,
+        "admin_group": rec.admin_group,
+        "tenant_group_map": rec.tenant_group_map,
+        "require_email_verified": rec.require_email_verified,
+        "enabled": rec.enabled,
+        "created_at": rec.created_at,
+    })).into_response()
 }
 
 pub async fn delete_oidc_provider_admin(

@@ -40,6 +40,11 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
   const [oidcIssuer, setOidcIssuer] = useState('');
   const [oidcClientId, setOidcClientId] = useState('');
   const [oidcSecret, setOidcSecret] = useState('');
+  const [oidcScopes, setOidcScopes] = useState('openid profile email');
+  const [oidcGroupClaim, setOidcGroupClaim] = useState('groups');
+  const [oidcAdminGroup, setOidcAdminGroup] = useState('');
+  const [oidcTenantMapJson, setOidcTenantMapJson] = useState('{}');
+  const [oidcRequireVerifiedEmail, setOidcRequireVerifiedEmail] = useState(true);
 
   async function loadAll() {
     const [ov, tn, br, bk, sl, oi, au] = await Promise.all([
@@ -430,37 +435,83 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
       {tab === 'oidc' && (
         <div className="tb-glass rounded-2xl p-6 space-y-4">
           <h3 className="font-semibold">Single Sign-On (OIDC) Providers</h3>
+          <div className="p-3 rounded-xl bg-slate-500/10 border border-slate-500/20 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span>
+              <strong>Redirect / Callback URI:</strong>{' '}
+              <code className="font-mono select-all">{`${window.location.origin}/api/auth/oidc/callback`}</code>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard?.writeText(`${window.location.origin}/api/auth/oidc/callback`);
+                setMsg('Copied OIDC Callback URI.');
+              }}
+              className="px-2.5 py-1 rounded border border-sky-500/40 hover:bg-sky-500/10"
+            >
+              Copy URI
+            </button>
+          </div>
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
             <input className="tb-input" placeholder="Name" value={oidcName} onChange={(e) => setOidcName(e.target.value)} />
             <input className="tb-input" placeholder="https://auth.example.com/application/o/turnbuckle/" value={oidcIssuer} onChange={(e) => setOidcIssuer(e.target.value)} />
             <input className="tb-input" placeholder="Client ID" value={oidcClientId} onChange={(e) => setOidcClientId(e.target.value)} />
             <input className="tb-input" type="password" placeholder="Client Secret" value={oidcSecret} onChange={(e) => setOidcSecret(e.target.value)} />
           </div>
-          <button
-            onClick={async () => {
-              await apiFetch('/admin/oidc', {
-                method: 'POST',
-                body: JSON.stringify({
-                  name: oidcName,
-                  issuer_url: oidcIssuer,
-                  client_id: oidcClientId,
-                  client_secret: oidcSecret,
-                  require_email_verified: true,
-                  enabled: true
-                })
-              });
-              setOidcIssuer('');
-              setOidcClientId('');
-              setOidcSecret('');
-              loadAll();
-            }}
-            className="px-4 py-2 rounded-lg tb-btn-primary text-sm"
-          >
-            Save OIDC Provider
-          </button>
+          <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+            <input className="tb-input" placeholder="Scopes (openid profile email)" value={oidcScopes} onChange={(e) => setOidcScopes(e.target.value)} />
+            <input className="tb-input" placeholder="Group Claim (groups)" value={oidcGroupClaim} onChange={(e) => setOidcGroupClaim(e.target.value)} />
+            <input className="tb-input" placeholder="Global Admin Group (optional)" value={oidcAdminGroup} onChange={(e) => setOidcAdminGroup(e.target.value)} />
+            <input className="tb-input font-mono text-xs" placeholder='Tenant Group Map {"Beta Users":"beta"}' value={oidcTenantMapJson} onChange={(e) => setOidcTenantMapJson(e.target.value)} />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <label className="flex items-center gap-2 text-xs">
+              <input type="checkbox" checked={oidcRequireVerifiedEmail} onChange={(e) => setOidcRequireVerifiedEmail(e.target.checked)} />
+              Require verified email claim (<code>email_verified = true</code>)
+            </label>
+            <button
+              onClick={async () => {
+                setErr(null);
+                let parsedMap: Record<string, unknown> = {};
+                try {
+                  parsedMap = oidcTenantMapJson.trim() ? JSON.parse(oidcTenantMapJson) : {};
+                } catch {
+                  setErr('Tenant Group Map must be valid JSON (e.g. {"Beta Users": "beta"}).');
+                  return;
+                }
+                await apiFetch('/admin/oidc', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    name: oidcName,
+                    issuer_url: oidcIssuer,
+                    client_id: oidcClientId,
+                    client_secret: oidcSecret,
+                    scopes: oidcScopes,
+                    group_claim: oidcGroupClaim,
+                    admin_group: oidcAdminGroup,
+                    tenant_group_map: parsedMap,
+                    require_email_verified: oidcRequireVerifiedEmail,
+                    enabled: true
+                  })
+                });
+                setOidcIssuer('');
+                setOidcClientId('');
+                setOidcSecret('');
+                setMsg('OIDC provider saved.');
+                loadAll();
+              }}
+              className="px-4 py-2 rounded-lg tb-btn-primary text-sm"
+            >
+              Save OIDC Provider
+            </button>
+          </div>
           {oidcs.map((p) => (
-            <div key={p.id} className="p-3 rounded-xl border border-slate-500/20 flex items-center justify-between text-xs">
-              <span><strong>{p.name}</strong> · {p.issuer_url}</span>
+            <div key={p.id} className="p-3 rounded-xl border border-slate-500/20 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div>
+                <div><strong>{p.name}</strong> · <code>{p.issuer_url}</code></div>
+                <div className="opacity-70 mt-0.5">
+                  Claim: <code>{p.group_claim}</code> · Admin Group: <code>{p.admin_group || '-'}</code> · Tenant Map: <code>{JSON.stringify(p.tenant_group_map || {})}</code> · Verified Email: {p.require_email_verified ? 'Required' : 'Optional'}
+                </div>
+              </div>
               <button onClick={() => apiFetch(`/admin/oidc/${p.id}`, { method: 'DELETE' }).then(loadAll)} className="text-red-400">Delete</button>
             </div>
           ))}

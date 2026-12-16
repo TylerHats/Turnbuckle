@@ -605,8 +605,10 @@ pub async fn oidc_start(
 
 #[derive(Deserialize)]
 pub struct OidcCallbackQuery {
-    pub code: String,
-    pub state: String,
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
 }
 
 pub async fn oidc_callback(
@@ -615,7 +617,20 @@ pub async fn oidc_callback(
     headers: HeaderMap,
     Query(q): Query<OidcCallbackQuery>,
 ) -> impl IntoResponse {
-    let Some(pending) = state.pending_oidc.write().await.remove(&q.state) else {
+    if let Some(err) = q.error.as_deref() {
+        let msg = q
+            .error_description
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(err);
+        let enc: String = url::form_urlencoded::byte_serialize(msg.as_bytes()).collect();
+        let redir = format!("/?oidc_error={enc}");
+        return Redirect::to(&redir).into_response();
+    }
+    let (Some(code), Some(state_param)) = (q.code, q.state) else {
+        return Redirect::to("/?oidc_error=missing_oidc_parameters").into_response();
+    };
+    let Some(pending) = state.pending_oidc.write().await.remove(&state_param) else {
         return (StatusCode::BAD_REQUEST, "Invalid or expired OIDC state.").into_response();
     };
     if pending.expires_at < Utc::now() {
@@ -647,7 +662,7 @@ pub async fn oidc_callback(
     .set_redirect_uri(RedirectUrl::new(redirect_uri).unwrap());
 
     let token_res = match client
-        .exchange_code(AuthorizationCode::new(q.code))
+        .exchange_code(AuthorizationCode::new(code))
         .set_pkce_verifier(PkceCodeVerifier::new(pending.pkce_verifier))
         .request_async(openidconnect::reqwest::async_http_client)
         .await
@@ -670,16 +685,19 @@ pub async fn oidc_callback(
     if let Some(ui_url) = userinfo_url_opt {
         use openidconnect::OAuth2TokenResponse;
         let access_tok = token_res.access_token().secret();
-        if let Ok(resp) = state
+        match state
             .http_client
             .get(&ui_url)
             .bearer_auth(access_tok)
             .send()
             .await
         {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
-                userinfo_json = val;
+            Ok(resp) => {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    userinfo_json = val;
+                }
             }
+            Err(e) => tracing::warn!("OIDC userinfo fetch failed: {e}"),
         }
     }
 
@@ -814,7 +832,7 @@ pub async fn oidc_callback(
     } else {
         "/".to_string()
     };
-    (StatusCode::FOUND, hdrs, Redirect::temporary(&target)).into_response()
+    (hdrs, Redirect::to(&target)).into_response()
 }
 
 // =============================================================================

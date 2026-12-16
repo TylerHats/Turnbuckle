@@ -209,14 +209,30 @@ pub async fn authenticate_request(
     };
 
     if from_cookie && require_csrf_on_mutation && is_mutating_method(method) {
+        if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if sfs.eq_ignore_ascii_case("cross-site") {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "csrf_cross_site" })),
+                ));
+            }
+        }
         let proxy = state.proxy_settings.read().await;
+        let expected_origin = origin_of(&proxy.public_url);
+        let req_origin = format!("{}://{}", cinfo.proto, cinfo.host);
         if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            let expected_origin = origin_of(&proxy.public_url);
-            let req_origin = format!("{}://{}", cinfo.proto, cinfo.host);
             if origin != expected_origin && origin != req_origin {
                 return Err((
                     StatusCode::FORBIDDEN,
                     Json(serde_json::json!({ "error": "csrf_origin_mismatch" })),
+                ));
+            }
+        } else if let Some(referer) = headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
+            let ref_origin = origin_of(referer);
+            if ref_origin != expected_origin && ref_origin != req_origin {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "csrf_referer_mismatch" })),
                 ));
             }
         }

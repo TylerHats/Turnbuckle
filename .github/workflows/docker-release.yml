@@ -78,7 +78,7 @@ jobs:
           format: 'table'
           exit-code: '1'
           ignore-unfixed: true
-          pkg-types: 'os,library'
+          vuln-type: 'os,library'
           severity: 'CRITICAL,HIGH'
 
       - name: Log in to GitHub Container Registry
