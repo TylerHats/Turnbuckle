@@ -34,6 +34,15 @@ jobs:
             -output target/universal-apple-darwin/release/turnbuckle-tray
           bash packaging/macos/build-pkg.sh "${GITHUB_REF_NAME#v}" dist-macos
 
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: turnbuckle-macos-universal
+          path: |
+            dist-macos/
+            target/universal-apple-darwin/release/turnbuckle-agent
+            target/universal-apple-darwin/release/turnbuckle-tray
+
       - name: Upload macOS package
         if: github.event_name == 'release'
         env:
