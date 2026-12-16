@@ -78,6 +78,8 @@ pub struct PasskeyRecord {
 pub struct WebSessionRecord {
     pub id: String,
     pub user_id: String,
+    /// SHA-256 of the session cookie. Never send this to browsers.
+    #[serde(skip_serializing)]
     pub token_hash: String,
     pub mfa_verified: bool,
     pub ip: String,
@@ -173,6 +175,7 @@ pub struct DeviceAuthRequestRecord {
     pub id: String,
     pub device_id: String,
     pub user_code: String,
+    #[serde(skip_serializing)]
     pub device_code_hash: String,
     pub state: String,
     pub tenant_id: Option<String>,

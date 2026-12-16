@@ -287,6 +287,11 @@ impl RateLimiter {
             return false;
         }
         q.push_back(now);
+        // Drop idle keys so unbounded client IPs cannot grow this map forever.
+        if map.len() > 4096 {
+            let stale_before = now - 3600;
+            map.retain(|_, entries| entries.back().copied().unwrap_or(0) >= stale_before);
+        }
         true
     }
 }
@@ -322,6 +327,15 @@ pub struct PendingDownloadTicket {
     pub expires_at: DateTime<Utc>,
 }
 
+/// TOTP secret held until the user confirms a code. Starting enrollment must not
+/// replace or disable an authenticator that is already on the account.
+#[derive(Clone)]
+pub struct PendingTotpEnrollment {
+    pub secret_enc: String,
+    pub recovery_codes_json: String,
+    pub expires_at: DateTime<Utc>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
@@ -343,18 +357,33 @@ pub struct AppState {
     pub pending_webauthn_reg: Arc<RwLock<HashMap<String, PendingWebauthnReg>>>,
     pub pending_webauthn_auth: Arc<RwLock<HashMap<String, PendingWebauthnAuth>>>,
     pub pending_download_tickets: Arc<RwLock<HashMap<String, PendingDownloadTicket>>>,
+    pub pending_totp: Arc<RwLock<HashMap<String, PendingTotpEnrollment>>>,
+    /// Serializes first-run setup so two callers cannot both become the initial admin.
+    pub oobe_lock: Arc<tokio::sync::Mutex<()>>,
     pub http_client: reqwest::Client,
 }
 
 impl AppState {
     pub async fn reload_runtime_settings(&self) -> anyhow::Result<()> {
-        let oobe: bool = self.db.get_setting("oobe_completed").await?.unwrap_or(false);
+        let oobe: bool = self
+            .db
+            .get_setting("oobe_completed")
+            .await?
+            .unwrap_or(false);
         *self.oobe_completed.write().await = oobe;
 
-        if let Some(p) = self.db.get_setting::<ProxySettings>("proxy_settings").await? {
+        if let Some(p) = self
+            .db
+            .get_setting::<ProxySettings>("proxy_settings")
+            .await?
+        {
             *self.proxy_settings.write().await = p;
         }
-        if let Some(b) = self.db.get_setting::<BrandingConfig>("branding_config").await? {
+        if let Some(b) = self
+            .db
+            .get_setting::<BrandingConfig>("branding_config")
+            .await?
+        {
             *self.branding.write().await = b;
         }
         Ok(())
@@ -364,13 +393,9 @@ impl AppState {
         let proxy = self.proxy_settings.read().await.clone();
         let rp_origin = url::Url::parse(&proxy.public_url)
             .unwrap_or_else(|_| url::Url::parse("http://localhost:8080").unwrap());
-        let rp_id = rp_origin
-            .host_str()
-            .unwrap_or("localhost")
-            .to_string();
+        let rp_id = rp_origin.host_str().unwrap_or("localhost").to_string();
         let branding = self.branding.read().await;
-        let builder = WebauthnBuilder::new(&rp_id, &rp_origin)?
-            .rp_name(&branding.app_name);
+        let builder = WebauthnBuilder::new(&rp_id, &rp_origin)?.rp_name(&branding.app_name);
         Ok(builder.build()?)
     }
 

@@ -27,6 +27,40 @@ use crate::state::{AppState, DownloadSafetySettings, PendingDownloadTicket, Sign
 
 const TRAILER_MAGIC: &[u8] = b"\nTURNBUCKLE_CONFIG_V1:";
 
+fn safe_display_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| {
+            !c.is_control() && *c != '"' && *c != '\'' && *c != '`' && *c != '$' && *c != '\\'
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "Turnbuckle".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn slug_filename(name: &str) -> String {
+    let slug: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "turnbuckle".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[derive(Serialize)]
 pub struct PublicDownloadMeta {
     pub enabled: bool,
@@ -120,16 +154,28 @@ pub async fn authorize_public_download(
         .flatten()
         .unwrap_or_default();
     if !safety.public_downloads_enabled {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "public_downloads_disabled"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "public_downloads_disabled"})),
+        )
+            .into_response();
     }
 
     let trusted = state.trusted_proxy_nets().await;
     let cinfo = extract_client_info(connect.map(|c| c.0), &headers, &trusted);
     if !safety.ip_allowlist.is_empty() && !ip_in_list(cinfo.ip, &safety.ip_allowlist) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "ip_not_allowlisted"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "ip_not_allowlisted"})),
+        )
+            .into_response();
     }
     if ip_in_list(cinfo.ip, &safety.ip_blocklist) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "ip_blocked"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "ip_blocked"})),
+        )
+            .into_response();
     }
 
     if !state
@@ -141,29 +187,49 @@ pub async fn authorize_public_download(
         )
         .await
     {
-        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error": "download_rate_limited"}))).into_response();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({"error": "download_rate_limited"})),
+        )
+            .into_response();
     }
 
     if safety.require_access_pin {
         let pin = req.access_pin.as_deref().unwrap_or("");
         if !turnbuckle_crypto::constant_time_eq_hex(pin, &safety.access_pin) {
-            return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "invalid_access_pin"}))).into_response();
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "invalid_access_pin"})),
+            )
+                .into_response();
         }
     }
 
     if safety.require_altcha_pow {
         let Some(pow) = req.altcha else {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "pow_required"}))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "pow_required"})),
+            )
+                .into_response();
         };
         if let Err(e) = verify_altcha_payload(&state.vault, &pow) {
-            return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": format!("pow_failed: {e}")}))).into_response();
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": format!("pow_failed: {e}")})),
+            )
+                .into_response();
         }
     }
 
     if safety.require_turnstile && !safety.turnstile_secret_key.is_empty() {
         let tok = req.turnstile_token.as_deref().unwrap_or("");
         if tok.is_empty() {
-            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "turnstile_required"}))).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "turnstile_required"})),
+            )
+                .into_response();
         }
         let verify_res = state
             .http_client
@@ -183,7 +249,11 @@ pub async fn authorize_public_download(
             Err(_) => false,
         };
         if !ok {
-            return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "turnstile_verification_failed"}))).into_response();
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({"error": "turnstile_verification_failed"})),
+            )
+                .into_response();
         }
     }
 
@@ -196,7 +266,8 @@ pub async fn authorize_public_download(
         },
     );
 
-    Json(serde_json::json!({ "ok": true, "ticket": ticket, "expires_in_secs": 300 })).into_response()
+    Json(serde_json::json!({ "ok": true, "ticket": ticket, "expires_in_secs": 300 }))
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -244,15 +315,22 @@ async fn build_installer_payload(
                 .await
             {
                 if sign_cfg.enabled && sign_cfg.auto_sign_downloads {
-                    let fname = format!("{}-{}-{}.exe", branding.app_name.to_lowercase(), clean_os, clean_arch);
-                    if let Ok((signed, _)) = signing::sign_pe_bytes(&sign_cfg, &fname, bin.clone()).await {
+                    let fname = format!(
+                        "{}-{}-{}.exe",
+                        branding.app_name.to_lowercase(),
+                        clean_os,
+                        clean_arch
+                    );
+                    if let Ok((signed, _)) =
+                        signing::sign_pe_bytes(&sign_cfg, &fname, bin.clone()).await
+                    {
                         bin = signed;
                     }
                 }
             }
             let out_name = format!(
                 "{}-installer-{}-{}.exe",
-                branding.app_name.replace(' ', "-"),
+                slug_filename(&branding.app_name),
                 clean_os,
                 clean_arch
             );
@@ -265,29 +343,36 @@ async fn build_installer_payload(
 
     // Fallback: generate a clean branded cross-platform bootstrap installer script
     let server = proxy.public_url.trim_end_matches('/');
-    let tok_arg = enrollment_token
-        .map(|t| format!(" --token \"{t}\""))
-        .unwrap_or_default();
+    let safe_token = enrollment_token
+        .unwrap_or("")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect::<String>();
+    let tok_arg = if safe_token.is_empty() {
+        String::new()
+    } else {
+        format!(" --token '{safe_token}'")
+    };
+    let safe_app = safe_display_name(&branding.app_name);
 
     if clean_os == "windows" {
         let ps1 = format!(
-            "# {} Windows Endpoint Bootstrap Installer\n\
+            "# {safe_app} Windows Endpoint Bootstrap Installer\n\
              $ErrorActionPreference = 'Stop'\n\
-             $ServerUrl = '{}'\n\
-             Write-Host 'Installing {} agent from' $ServerUrl\n\
+             $ServerUrl = '{server}'\n\
+             Write-Host 'Installing {safe_app} agent from' $ServerUrl\n\
              # Future signed PE slot binary will replace this bootstrap script automatically.\n\
-             Write-Host 'Enrollment command: turnbuckle-agent.exe enroll --server' $ServerUrl '{}'\n",
-            branding.app_name, server, branding.app_name, tok_arg
+             Write-Host 'Enrollment command: turnbuckle-agent.exe enroll --server' $ServerUrl '{tok_arg}'\n",
         );
         Ok((
-            format!("{}-bootstrap-{}.ps1", branding.app_name.replace(' ', "-"), clean_arch),
+            format!("{}-bootstrap-{}.ps1", slug_filename(&safe_app), clean_arch),
             ps1.into_bytes(),
         ))
     } else {
         let sh = format!(
             "#!/usr/bin/env bash\nset -euo pipefail\n\
              SERVER_URL=\"{server}\"\n\
-             echo \"Installing {} endpoint agent for {clean_os}/{clean_arch}...\"\n\
+             echo \"Installing {safe_app} endpoint agent for {clean_os}/{clean_arch}...\"\n\
              mkdir -p /etc/turnbuckle\n\
              cat > /etc/turnbuckle/bootstrap.json <<'EOF'\n{}\nEOF\n\
              chmod 600 /etc/turnbuckle/bootstrap.json\n\
@@ -296,11 +381,15 @@ async fn build_installer_payload(
              else\n\
                echo \"Bootstrap config written to /etc/turnbuckle/bootstrap.json. Place turnbuckle-agent binary in /usr/local/bin/turnbuckle-agent.\"\n\
              fi\n",
-            branding.app_name,
             serde_json::to_string_pretty(&cfg_json)?
         );
         Ok((
-            format!("{}-install-{}-{}.sh", branding.app_name.to_lowercase().replace(' ', "-"), clean_os, clean_arch),
+            format!(
+                "{}-install-{}-{}.sh",
+                slug_filename(&safe_app),
+                clean_os,
+                clean_arch
+            ),
             sh.into_bytes(),
         ))
     }
@@ -326,21 +415,38 @@ pub async fn download_public_file(
 
     let trusted = state.trusted_proxy_nets().await;
     let cinfo = extract_client_info(connect.map(|c| c.0), &headers, &trusted);
-    let requires_gate = safety.require_altcha_pow || safety.require_turnstile || safety.require_access_pin;
+    let requires_gate =
+        safety.require_altcha_pow || safety.require_turnstile || safety.require_access_pin;
     if requires_gate {
         let Some(ticket) = q.ticket else {
-            return (StatusCode::FORBIDDEN, "Missing download authorization ticket").into_response();
+            return (
+                StatusCode::FORBIDDEN,
+                "Missing download authorization ticket",
+            )
+                .into_response();
         };
         let Some(stored) = state.pending_download_tickets.write().await.remove(&ticket) else {
-            return (StatusCode::FORBIDDEN, "Invalid or already used download ticket").into_response();
+            return (
+                StatusCode::FORBIDDEN,
+                "Invalid or already used download ticket",
+            )
+                .into_response();
         };
         if stored.expires_at < Utc::now() || stored.ip != cinfo.ip.to_string() {
-            return (StatusCode::FORBIDDEN, "Download ticket expired or IP mismatch").into_response();
+            return (
+                StatusCode::FORBIDDEN,
+                "Download ticket expired or IP mismatch",
+            )
+                .into_response();
         }
     }
 
     let Ok(_permit) = state.download_semaphore.try_acquire() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "Too many concurrent downloads").into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent downloads",
+        )
+            .into_response();
     };
 
     match build_installer_payload(&state, &os, &arch, None).await {
@@ -383,11 +489,19 @@ pub async fn download_prekeyed_file(
         valid
     };
     if !sql_ok {
-        return (StatusCode::NOT_FOUND, "Pre-keyed enrollment link is invalid, revoked, or exhausted").into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            "Pre-keyed enrollment link is invalid, revoked, or exhausted",
+        )
+            .into_response();
     }
 
     let Ok(_permit) = state.download_semaphore.try_acquire() else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "Too many concurrent downloads").into_response();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Too many concurrent downloads",
+        )
+            .into_response();
     };
 
     match build_installer_payload(&state, &os, &arch, Some(&token)).await {

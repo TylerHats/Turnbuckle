@@ -34,23 +34,34 @@ pub async fn get_system_overview(
     headers: HeaderMap,
     method: Method,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemSettingsRead) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let proxy = state.proxy_settings.read().await.clone();
     let relay = state.relay.get_config().await;
     let branding = state.branding.read().await.clone();
-    let download_safety = state
+    let mut download_safety = state
         .db
         .get_setting_secret::<DownloadSafetySettings>(&state.vault, "download_safety")
         .await
         .ok()
         .flatten()
         .unwrap_or_default();
+    if !download_safety.access_pin.is_empty() {
+        download_safety.access_pin = "••••••••".to_string();
+    }
+    if !download_safety.turnstile_secret_key.is_empty() {
+        download_safety.turnstile_secret_key = "••••••••".to_string();
+    }
     let mut smtp_cfg = state
         .db
         .get_setting_secret::<SmtpSettings>(&state.vault, "smtp_settings")
@@ -120,22 +131,33 @@ pub async fn update_relay_settings(
     method: Method,
     Json(mut cfg): Json<RelayNetworkConfig>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemRelayManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let prev = state.relay.get_config().await;
     cfg.revision = prev.revision + 1;
     if let Err(e) = state.relay.apply_config(cfg.clone()).await {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response();
     }
     let _ = state.db.set_setting("relay_config", &cfg).await;
     state
         .hub
-        .broadcast(ControlWsMessage::NetworkConfigUpdate { network: cfg.clone() })
+        .broadcast(ControlWsMessage::NetworkConfigUpdate {
+            network: cfg.clone(),
+        })
         .await;
     Json(cfg).into_response()
 }
@@ -146,12 +168,17 @@ pub async fn run_relay_self_tests(
     headers: HeaderMap,
     method: Method,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemRelayManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     Json(state.relay.run_self_tests(state.http_port).await).into_response()
 }
@@ -163,12 +190,17 @@ pub async fn update_proxy_settings(
     method: Method,
     Json(cfg): Json<ProxySettings>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemSettingsWrite) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let _ = state.db.set_setting("proxy_settings", &cfg).await;
     *state.proxy_settings.write().await = cfg.clone();
@@ -180,19 +212,44 @@ pub async fn update_download_safety(
     connect: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     method: Method,
-    Json(cfg): Json<DownloadSafetySettings>,
+    Json(mut cfg): Json<DownloadSafetySettings>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemDownloadSafetyManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
+    }
+    if cfg.access_pin.contains('•') || cfg.turnstile_secret_key.contains('•') {
+        if let Ok(Some(prev)) = state
+            .db
+            .get_setting_secret::<DownloadSafetySettings>(&state.vault, "download_safety")
+            .await
+        {
+            if cfg.access_pin.contains('•') {
+                cfg.access_pin = prev.access_pin;
+            }
+            if cfg.turnstile_secret_key.contains('•') {
+                cfg.turnstile_secret_key = prev.turnstile_secret_key;
+            }
+        }
     }
     let _ = state
         .db
         .set_setting_secret(&state.vault, "download_safety", &cfg)
         .await;
+    if !cfg.access_pin.is_empty() {
+        cfg.access_pin = "••••••••".to_string();
+    }
+    if !cfg.turnstile_secret_key.is_empty() {
+        cfg.turnstile_secret_key = "••••••••".to_string();
+    }
     Json(cfg).into_response()
 }
 
@@ -203,12 +260,17 @@ pub async fn update_branding_settings(
     method: Method,
     Json(mut cfg): Json<BrandingConfig>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemBrandingManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let prev = state.branding.read().await.clone();
     cfg.revision = prev.revision + 1;
@@ -216,7 +278,9 @@ pub async fn update_branding_settings(
     *state.branding.write().await = cfg.clone();
     state
         .hub
-        .broadcast(ControlWsMessage::BrandingUpdate { branding: cfg.clone() })
+        .broadcast(ControlWsMessage::BrandingUpdate {
+            branding: cfg.clone(),
+        })
         .await;
     Json(cfg).into_response()
 }
@@ -228,12 +292,17 @@ pub async fn upload_branding_logo(
     method: Method,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemBrandingManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
 
     while let Ok(Some(field)) = multipart.next_field().await {
@@ -242,17 +311,27 @@ pub async fn upload_branding_logo(
                 continue;
             };
             if bytes.len() > 5 * 1024 * 1024 {
-                return (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error": "logo_too_large"}))).into_response();
+                return (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Json(serde_json::json!({"error": "logo_too_large"})),
+                )
+                    .into_response();
             }
             let Ok(img) = image::load_from_memory(&bytes) else {
-                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "invalid_image_format"}))).into_response();
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "invalid_image_format"})),
+                )
+                    .into_response();
             };
             std::fs::create_dir_all(&state.branding_dir).ok();
             let logo_512 = img.resize(512, 512, image::imageops::FilterType::Lanczos3);
             let _ = logo_512.save(state.branding_dir.join("logo.png"));
 
             // Generate Light/Dark monochrome tray icons + favicon from uploaded logo
-            let tray_src = img.resize(64, 64, image::imageops::FilterType::Lanczos3).to_rgba8();
+            let tray_src = img
+                .resize(64, 64, image::imageops::FilterType::Lanczos3)
+                .to_rgba8();
             let mut tray_light = tray_src.clone();
             let mut tray_dark = tray_src.clone();
             for px in tray_light.pixels_mut() {
@@ -281,12 +360,18 @@ pub async fn upload_branding_logo(
             *state.branding.write().await = brand.clone();
             state
                 .hub
-                .broadcast(ControlWsMessage::BrandingUpdate { branding: brand.clone() })
+                .broadcast(ControlWsMessage::BrandingUpdate {
+                    branding: brand.clone(),
+                })
                 .await;
             return Json(serde_json::json!({ "ok": true, "branding": brand })).into_response();
         }
     }
-    (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "missing_file"}))).into_response()
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"error": "missing_file"})),
+    )
+        .into_response()
 }
 
 pub async fn update_smtp_settings(
@@ -296,12 +381,17 @@ pub async fn update_smtp_settings(
     method: Method,
     Json(mut cfg): Json<SmtpSettings>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemSmtpManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     if cfg.password.contains('•') {
         if let Ok(Some(prev)) = state
@@ -331,23 +421,43 @@ pub async fn test_smtp_admin(
     method: Method,
     Json(req): Json<AdminTestSmtpReq>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemSmtpManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let Ok(Some(cfg)) = state
         .db
         .get_setting_secret::<SmtpSettings>(&state.vault, "smtp_settings")
         .await
     else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": "SMTP not configured"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "error": "SMTP not configured"})),
+        )
+            .into_response();
     };
-    match smtp::send_email(&cfg, &req.recipient, "Turnbuckle SMTP Test", "Turnbuckle SMTP delivery verified.").await {
+    match smtp::send_email(
+        &cfg,
+        &req.recipient,
+        "Turnbuckle SMTP Test",
+        "Turnbuckle SMTP delivery verified.",
+    )
+    .await
+    {
         Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "ok": false, "error": e.to_string() }))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
+        )
+            .into_response(),
     }
 }
 
@@ -358,12 +468,17 @@ pub async fn update_signing_settings(
     method: Method,
     Json(mut cfg): Json<SigningSettings>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemSigningManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     if cfg.api_key.contains('•') {
         if let Ok(Some(prev)) = state
@@ -388,12 +503,17 @@ pub async fn test_signing_connection_admin(
     method: Method,
     Json(override_cfg): Json<Option<SigningSettings>>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemSigningManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let mut cfg = override_cfg.unwrap_or_default();
     if cfg.endpoint_url.trim().is_empty() || cfg.api_key.contains('•') {
@@ -418,19 +538,28 @@ pub async fn test_signing_sign_admin(
     headers: HeaderMap,
     method: Method,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemSigningManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let Ok(Some(cfg)) = state
         .db
         .get_setting_secret::<SigningSettings>(&state.vault, "signing_settings")
         .await
     else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Signing API not configured"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "Signing API not configured"})),
+        )
+            .into_response();
     };
     // Try existing Windows slot if present, else return clear message
     let slots = state.db.list_agent_slots().await.unwrap_or_default();
@@ -438,11 +567,19 @@ pub async fn test_signing_sign_admin(
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Upload or build a Windows PE agent slot first to test full Authenticode signing."}))).into_response();
     };
     let Ok(bytes) = std::fs::read(&win_slot.file_path) else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "Windows slot file missing"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "Windows slot file missing"})),
+        )
+            .into_response();
     };
     match signing::sign_pe_bytes(&cfg, "test-agent.exe", bytes).await {
         Ok((_signed, res)) => Json(res).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"success": false, "error": e.to_string()}))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"success": false, "error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 
@@ -456,12 +593,17 @@ pub async fn list_bridges(
     headers: HeaderMap,
     method: Method,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemBridgesManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     Json(state.db.list_bridges().await.unwrap_or_default()).into_response()
 }
@@ -487,12 +629,17 @@ pub async fn create_bridge(
     method: Method,
     Json(req): Json<CreateBridgeReq>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemBridgesManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let rec = CrossTenantBridgeRecord {
         id: Uuid::new_v4().to_string(),
@@ -504,7 +651,9 @@ pub async fn create_bridge(
         dst_device_id: req.dst_device_id.filter(|s| !s.is_empty()),
         bidirectional: req.bidirectional,
         allowed_ports: req.allowed_ports.unwrap_or_else(|| vec!["*".to_string()]),
-        expires_at: req.duration_minutes.map(|m| Utc::now() + Duration::minutes(m)),
+        expires_at: req
+            .duration_minutes
+            .map(|m| Utc::now() + Duration::minutes(m)),
         enabled: true,
         created_by: auth.user.id.clone(),
         created_at: Utc::now(),
@@ -539,12 +688,17 @@ pub async fn delete_bridge(
     method: Method,
     AxumPath(bridge_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemBridgesManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let existing = state.db.list_bridges().await.unwrap_or_default();
     let _ = state.db.delete_bridge(&bridge_id).await;
@@ -565,12 +719,17 @@ pub async fn list_oidc_providers_admin(
     headers: HeaderMap,
     method: Method,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemOidcManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     Json(state.db.list_oidc_providers().await.unwrap_or_default()).into_response()
 }
@@ -597,12 +756,17 @@ pub async fn upsert_oidc_provider_admin(
     method: Method,
     Json(req): Json<UpsertOidcReq>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemOidcManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let id = req.id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let enc_secret = if req.client_secret.contains('•') || req.client_secret.is_empty() {
@@ -628,10 +792,14 @@ pub async fn upsert_oidc_provider_admin(
         issuer_url: req.issuer_url,
         client_id: req.client_id,
         client_secret_enc: enc_secret,
-        scopes: req.scopes.unwrap_or_else(|| "openid profile email".to_string()),
+        scopes: req
+            .scopes
+            .unwrap_or_else(|| "openid profile email".to_string()),
         group_claim: req.group_claim.unwrap_or_else(|| "groups".to_string()),
         admin_group: req.admin_group.unwrap_or_default(),
-        tenant_group_map: req.tenant_group_map.unwrap_or_else(|| serde_json::json!({})),
+        tenant_group_map: req
+            .tenant_group_map
+            .unwrap_or_else(|| serde_json::json!({})),
         require_email_verified: req.require_email_verified,
         enabled: req.enabled,
         created_at: Utc::now(),
@@ -647,12 +815,17 @@ pub async fn delete_oidc_provider_admin(
     method: Method,
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemOidcManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let _ = state.db.delete_oidc_provider(&id).await;
     Json(serde_json::json!({ "ok": true })).into_response()
@@ -664,12 +837,17 @@ pub async fn list_backups(
     headers: HeaderMap,
     method: Method,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemBackupsManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     Json(state.db.list_backup_history().await.unwrap_or_default()).into_response()
 }
@@ -680,12 +858,17 @@ pub async fn trigger_manual_backup(
     headers: HeaderMap,
     method: Method,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemBackupsManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let sched = state
         .db
@@ -696,7 +879,11 @@ pub async fn trigger_manual_backup(
         .unwrap_or_default();
     match backup::create_backup(&state, "manual", sched.encrypt_archives).await {
         Ok(rec) => Json(rec).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 
@@ -707,12 +894,17 @@ pub async fn update_backup_schedule(
     method: Method,
     Json(cfg): Json<BackupScheduleSettings>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemBackupsManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let _ = state.db.set_setting("backup_schedule", &cfg).await;
     Json(cfg).into_response()
@@ -725,10 +917,11 @@ pub async fn download_backup_file(
     method: Method,
     AxumPath(filename): AxumPath<String>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemBackupsManage) {
         return (StatusCode::FORBIDDEN, "Forbidden").into_response();
     }
@@ -742,7 +935,10 @@ pub async fn download_backup_file(
             StatusCode::OK,
             [
                 (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{clean}\"")),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{clean}\""),
+                ),
             ],
             Body::from(bytes),
         )
@@ -758,23 +954,38 @@ pub async fn inspect_backup_upload(
     method: Method,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemBackupsManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     while let Ok(Some(field)) = multipart.next_field().await {
         if field.name() == Some("file") {
-            let Ok(bytes) = field.bytes().await else { continue; };
+            let Ok(bytes) = field.bytes().await else {
+                continue;
+            };
             return match backup::inspect_backup_bytes(&state, &bytes) {
                 Ok(m) => Json(m).into_response(),
-                Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+                Err(e) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                )
+                    .into_response(),
             };
         }
     }
-    (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "missing_file"}))).into_response()
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"error": "missing_file"})),
+    )
+        .into_response()
 }
 
 pub async fn restore_backup_upload(
@@ -784,23 +995,38 @@ pub async fn restore_backup_upload(
     method: Method,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemBackupsManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     while let Ok(Some(field)) = multipart.next_field().await {
         if field.name() == Some("file") {
-            let Ok(bytes) = field.bytes().await else { continue; };
+            let Ok(bytes) = field.bytes().await else {
+                continue;
+            };
             return match backup::restore_backup_bytes(&state, &bytes) {
                 Ok(m) => Json(serde_json::json!({ "ok": true, "manifest": m })).into_response(),
-                Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+                Err(e) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": e.to_string()})),
+                )
+                    .into_response(),
             };
         }
     }
-    (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "missing_file"}))).into_response()
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({"error": "missing_file"})),
+    )
+        .into_response()
 }
 
 pub async fn check_updates_admin(
@@ -810,12 +1036,17 @@ pub async fn check_updates_admin(
     method: Method,
     Json(body): Json<Option<serde_json::Value>>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemUpdatesManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let ch = body
         .as_ref()
@@ -823,7 +1054,11 @@ pub async fn check_updates_admin(
         .and_then(|v| v.as_str());
     match updater::check_for_updates(&state, ch).await {
         Ok(r) => Json(r).into_response(),
-        Err(e) => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 
@@ -834,12 +1069,17 @@ pub async fn update_updater_settings(
     method: Method,
     Json(cfg): Json<UpdaterSettings>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemUpdatesManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let _ = state.db.set_setting("updater_settings", &cfg).await;
     Json(cfg).into_response()
@@ -851,12 +1091,17 @@ pub async fn list_agent_slots_admin(
     headers: HeaderMap,
     method: Method,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemUpdatesManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     Json(state.db.list_agent_slots().await.unwrap_or_default()).into_response()
 }
@@ -869,12 +1114,17 @@ pub async fn upload_agent_slot_admin(
     AxumPath((os, arch)): AxumPath<(String, String)>,
     mut multipart: Multipart,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemUpdatesManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let mut version = state.version.clone();
     let mut channel = "stable".to_string();
@@ -906,11 +1156,19 @@ pub async fn upload_agent_slot_admin(
     }
 
     let Some(bytes) = file_bytes else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "missing_file"}))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "missing_file"})),
+        )
+            .into_response();
     };
     match updater::store_agent_slot_binary(&state, &os, &arch, &channel, &version, bytes).await {
         Ok(rec) => Json(rec).into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 
@@ -921,16 +1179,25 @@ pub async fn rollback_agent_slot_admin(
     method: Method,
     AxumPath((os, arch)): AxumPath<(String, String)>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemUpdatesManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     match updater::rollback_agent_slot(&state, &os, &arch, "stable").await {
         Ok(rec) => Json(rec).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 
@@ -941,12 +1208,17 @@ pub async fn update_siem_settings(
     method: Method,
     Json(mut cfg): Json<SiemSettings>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemSiemManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     if cfg.webhook_secret.contains('•') {
         if let Ok(Some(prev)) = state
@@ -970,14 +1242,23 @@ pub async fn list_global_audit_and_verify(
     headers: HeaderMap,
     method: Method,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemAuditRead) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
-    let logs = state.db.list_audit_logs(None, 500).await.unwrap_or_default();
+    let logs = state
+        .db
+        .list_audit_logs(None, 500)
+        .await
+        .unwrap_or_default();
     let (chain_valid, verified_count, broken_seq) = state
         .db
         .verify_audit_chain(&state.vault)

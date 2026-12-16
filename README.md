@@ -74,7 +74,18 @@ curl -fsSLO https://raw.githubusercontent.com/TylerHats/Turnbuckle/main/docker-c
 docker compose up -d
 ```
 
+`docker-compose.yml` pulls the published `tylerhats/turnbuckle:latest` image. It has no `build:` section. From a git checkout, build that tag yourself and then start compose:
+
+```bash
+docker build -t tylerhats/turnbuckle:latest .
+docker compose up -d
+```
+
 Point your reverse proxy (Nginx, Caddy, or Traefik) to `127.0.0.1:8080` and visit your HTTPS URL to run the interactive **OOBE Setup Wizard**.
+
+`X-Forwarded-*` is honored only when the TCP peer is inside `trusted_proxies`. Inside Docker that peer is the bridge gateway (often `172.17.0.1`), not `127.0.0.1`. The setup wizard self-test prints the peer address. Add that address only. Do not trust `172.16.0.0/12`.
+
+The control plane needs Rust 1.85 or newer and the OpenSSL development headers (`pkg-config` and `libssl-dev`). `Cargo.lock` includes crates that use Rust edition 2024, so Rust 1.83 cannot compile this tree. `install.sh` installs the current stable toolchain, `libssl-dev`, and the other build packages when they are missing.
 
 ### Option 2: Bare-Metal Debian / Ubuntu (`systemd`)
 
@@ -92,7 +103,7 @@ sudo ./install.sh
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `TURNBUCKLE_BIND` | `0.0.0.0` (`127.0.0.1` in `install.sh`) | Bind address for HTTP/WS server. |
+| `TURNBUCKLE_BIND` | `0.0.0.0` (`127.0.0.1` in `install.sh`, `0.0.0.0` in the container) | Bind address for HTTP/WS server. The binary default listens on all interfaces until OOBE is finished, so keep the first-run port on localhost or a private network. |
 | `TURNBUCKLE_PORT` | `8080` | Control plane HTTP + `/ws/agent` + `/ws/relay` port. |
 | `DATABASE_URL` | `sqlite://<DATA_DIR>/turnbuckle.db` | Database connection URL (`sqlite://...` WAL mode or `postgres://...`). |
 | `TURNBUCKLE_DATA_DIR` | `./data` (`/app/data` in Docker) | Persistent database, `.vault-key.json`, encrypted backups, and agent slots. |

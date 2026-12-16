@@ -135,6 +135,28 @@ impl Permission {
         .into_iter()
         .collect()
     }
+
+    /// Control-plane permissions. Tenant role editors must not grant these.
+    pub fn is_system(self) -> bool {
+        matches!(
+            self,
+            Self::SystemSettingsRead
+                | Self::SystemSettingsWrite
+                | Self::SystemTenantsManage
+                | Self::SystemBridgesManage
+                | Self::SystemOidcManage
+                | Self::SystemRelayManage
+                | Self::SystemBrandingManage
+                | Self::SystemSmtpManage
+                | Self::SystemSigningManage
+                | Self::SystemBackupsManage
+                | Self::SystemUpdatesManage
+                | Self::SystemAuditRead
+                | Self::SystemAuditExport
+                | Self::SystemSiemManage
+                | Self::SystemDownloadSafetyManage
+        )
+    }
 }
 
 /// Optional enterprise modules toggleable independently per tenant.
@@ -480,19 +502,51 @@ pub struct PeerMapPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ControlWsMessage {
-    PeerMapUpdate { payload: PeerMapPayload },
-    BrandingUpdate { branding: BrandingConfig },
-    NetworkConfigUpdate { network: RelayNetworkConfig },
-    SessionExpiringSoon { expires_at: DateTime<Utc>, seconds_remaining: u64 },
-    ReauthRequired { reason: String, login_url: String },
-    OtaUpdateAvailable { version: String, sha256: String, download_url: String, mandatory: bool },
+    PeerMapUpdate {
+        payload: PeerMapPayload,
+    },
+    BrandingUpdate {
+        branding: BrandingConfig,
+    },
+    NetworkConfigUpdate {
+        network: RelayNetworkConfig,
+    },
+    SessionExpiringSoon {
+        expires_at: DateTime<Utc>,
+        seconds_remaining: u64,
+    },
+    ReauthRequired {
+        reason: String,
+        login_url: String,
+    },
+    OtaUpdateAvailable {
+        version: String,
+        sha256: String,
+        download_url: String,
+        mandatory: bool,
+    },
     RequestPostureRefresh,
-    EndpointCandidate { public_addr: String, local_addrs: Vec<String> },
-    ActivityHeartbeat { rx_bytes: u64, tx_bytes: u64, user_active: bool },
-    PostureSubmission { report: PostureReport },
-    SelectExitNode { exit_node_device_id: Option<Uuid> },
-    Ping { ts: i64 },
-    Pong { ts: i64 },
+    EndpointCandidate {
+        public_addr: String,
+        local_addrs: Vec<String>,
+    },
+    ActivityHeartbeat {
+        rx_bytes: u64,
+        tx_bytes: u64,
+        user_active: bool,
+    },
+    PostureSubmission {
+        report: PostureReport,
+    },
+    SelectExitNode {
+        exit_node_device_id: Option<Uuid>,
+    },
+    Ping {
+        ts: i64,
+    },
+    Pong {
+        ts: i64,
+    },
 }
 
 /// Local IPC contract between `turnbuckle-agent` daemon and `turnbuckle-tray`.

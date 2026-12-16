@@ -255,7 +255,10 @@ pub fn compute_audit_entry_hash(
         actor_email.unwrap_or(""),
         target_id.unwrap_or("")
     );
-    format!("v2:{}", vault.hmac_sha256_hex("audit-chain-v2", payload.as_bytes()))
+    format!(
+        "v2:{}",
+        vault.hmac_sha256_hex("audit-chain-v2", payload.as_bytes())
+    )
 }
 
 /// WireGuard X25519 keypair helpers.
@@ -288,7 +291,11 @@ pub struct TotpSetup {
     pub recovery_codes_hashes: Vec<String>,
 }
 
-pub fn create_totp_setup(vault: &SecretVault, issuer: &str, account_email: &str) -> Result<TotpSetup> {
+pub fn create_totp_setup(
+    vault: &SecretVault,
+    issuer: &str,
+    account_email: &str,
+) -> Result<TotpSetup> {
     let mut raw = [0u8; 20];
     rand::thread_rng().fill_bytes(&mut raw);
     let secret = Secret::Raw(raw.to_vec());
@@ -335,6 +342,12 @@ pub fn verify_totp_code(secret_base32: &str, code: &str) -> bool {
     totp.check_current(code.trim()).unwrap_or(false)
 }
 
+pub fn current_totp_code(secret_base32: &str) -> Option<String> {
+    let secret = Secret::Encoded(secret_base32.to_string()).to_bytes().ok()?;
+    let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret, None, String::new()).ok()?;
+    totp.generate_current().ok()
+}
+
 /// Self-hosted ALTCHA-style SHA-256 Proof-of-Work challenge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AltchaChallenge {
@@ -354,11 +367,16 @@ pub struct AltchaPayload {
     pub signature: String,
 }
 
-pub fn issue_altcha_challenge(vault: &SecretVault, maxnumber: u64, ttl_secs: i64) -> AltchaChallenge {
+pub fn issue_altcha_challenge(
+    vault: &SecretVault,
+    maxnumber: u64,
+    ttl_secs: i64,
+) -> AltchaChallenge {
     let exp = Utc::now().timestamp() + ttl_secs;
     let nonce = random_token_urlsafe(12);
     let salt = format!("{nonce}?expires={exp}");
-    let secret_number: u64 = rand::Rng::gen_range(&mut rand::thread_rng(), 1000..=maxnumber.max(2000));
+    let secret_number: u64 =
+        rand::Rng::gen_range(&mut rand::thread_rng(), 1000..=maxnumber.max(2000));
     let challenge = sha256_hex(format!("{salt}{secret_number}").as_bytes());
     let signature = vault.hmac_sha256_hex("altcha-pow", format!("{challenge}|{salt}").as_bytes());
     AltchaChallenge {
@@ -404,7 +422,8 @@ pub fn generate_turn_ephemeral_creds(
 ) -> (String, String, DateTime<Utc>) {
     let expires_at = Utc::now() + chrono::Duration::seconds(ttl_secs);
     let username = format!("{}:{}", expires_at.timestamp(), device_id);
-    let mut mac = <HmacSha1 as Mac>::new_from_slice(turn_secret).expect("HMAC-SHA1 accepts any len");
+    let mut mac =
+        <HmacSha1 as Mac>::new_from_slice(turn_secret).expect("HMAC-SHA1 accepts any len");
     mac.update(username.as_bytes());
     let password = B64.encode(mac.finalize().into_bytes());
     (username, password, expires_at)
@@ -420,7 +439,8 @@ pub fn verify_turn_ephemeral_creds(turn_secret: &[u8], username: &str, password:
     if Utc::now().timestamp() > exp_ts {
         return false;
     }
-    let mut mac = <HmacSha1 as Mac>::new_from_slice(turn_secret).expect("HMAC-SHA1 accepts any len");
+    let mut mac =
+        <HmacSha1 as Mac>::new_from_slice(turn_secret).expect("HMAC-SHA1 accepts any len");
     mac.update(username.as_bytes());
     let expected = B64.encode(mac.finalize().into_bytes());
     constant_time_eq_hex(&expected, password)
@@ -450,7 +470,8 @@ pub fn verify_pe_authenticode_structure(buf: &[u8]) -> PeSignatureCheck {
     if &buf[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
         return fail("Missing PE\\0\\0 signature.");
     }
-    let size_of_opt = u16::from_le_bytes(buf[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
+    let size_of_opt =
+        u16::from_le_bytes(buf[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
     let opt_offset = e_lfanew + 24;
     if size_of_opt < 96 || opt_offset + size_of_opt > buf.len() {
         return fail("Truncated or invalid PE Optional Header.");
@@ -466,10 +487,14 @@ pub fn verify_pe_authenticode_structure(buf: &[u8]) -> PeSignatureCheck {
     }
     let num_data_dirs = u32::from_le_bytes(buf[num_rva_off..num_rva_off + 4].try_into().unwrap());
     let sec_dir_off = data_dir_start + 4 * 8;
-    if num_data_dirs <= 4 || sec_dir_off + 8 > opt_offset + size_of_opt || sec_dir_off + 8 > buf.len() {
+    if num_data_dirs <= 4
+        || sec_dir_off + 8 > opt_offset + size_of_opt
+        || sec_dir_off + 8 > buf.len()
+    {
         return fail("PE binary is missing Security DataDirectory entry.");
     }
-    let cert_offset = u32::from_le_bytes(buf[sec_dir_off..sec_dir_off + 4].try_into().unwrap()) as usize;
+    let cert_offset =
+        u32::from_le_bytes(buf[sec_dir_off..sec_dir_off + 4].try_into().unwrap()) as usize;
     let cert_size = u32::from_le_bytes(buf[sec_dir_off + 4..sec_dir_off + 8].try_into().unwrap());
     if cert_offset == 0 || cert_size < 16 {
         return fail("PE Security DataDirectory is empty (unsigned binary).");

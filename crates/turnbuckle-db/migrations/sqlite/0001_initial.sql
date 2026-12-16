@@ -295,6 +295,7 @@ CREATE TABLE IF NOT EXISTS agent_binary_slots (
     updated_at TEXT NOT NULL
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_tenant_overlay ON devices(tenant_id, overlay_ip);
 CREATE INDEX IF NOT EXISTS idx_devices_tenant ON devices(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_devices_owner ON devices(owner_user_id);
 CREATE INDEX IF NOT EXISTS idx_vpn_sessions_device ON vpn_sessions(device_id);

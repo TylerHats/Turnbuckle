@@ -99,8 +99,8 @@ impl Database {
             });
 
         let pool = if resolved.starts_with("postgres://") || resolved.starts_with("postgresql://") {
-            let opts = PgConnectOptions::from_str(&resolved)
-                .context("parsing PostgreSQL DATABASE_URL")?;
+            let opts =
+                PgConnectOptions::from_str(&resolved).context("parsing PostgreSQL DATABASE_URL")?;
             let pg = PgPoolOptions::new()
                 .max_connections(24)
                 .connect_with(opts)
@@ -169,13 +169,17 @@ impl Database {
                 "role-tenant-admin",
                 "Tenant Admin",
                 "Tenant-scoped user, device, ACL, DNS, and module administration",
-                Permission::default_tenant_admin().into_iter().collect::<Vec<_>>(),
+                Permission::default_tenant_admin()
+                    .into_iter()
+                    .collect::<Vec<_>>(),
             ),
             (
                 "role-user",
                 "Standard User",
                 "Self-service endpoint login, personal devices, and JIT requests",
-                Permission::default_standard_user().into_iter().collect::<Vec<_>>(),
+                Permission::default_standard_user()
+                    .into_iter()
+                    .collect::<Vec<_>>(),
             ),
         ];
         for (id, name, desc, perms) in builtins {
@@ -240,7 +244,10 @@ impl Database {
                 Ok(row.map(|r| (r.get::<String, _>(0), r.get::<i32, _>(1) != 0)))
             }
             DbPool::Postgres(p) => {
-                let row = sqlx::query(&pg_sql(sql)).bind(key).fetch_optional(p).await?;
+                let row = sqlx::query(&pg_sql(sql))
+                    .bind(key)
+                    .fetch_optional(p)
+                    .await?;
                 Ok(row.map(|r| (r.get::<String, _>(0), r.get::<i32, _>(1) != 0)))
             }
         }
@@ -517,7 +524,10 @@ impl Database {
             session_policy: serde_json::from_str(&r.get::<String, _>(5))?,
             dns_policy: serde_json::from_str(&r.get::<String, _>(6))?,
             posture_policy: serde_json::from_str(&r.get::<String, _>(7))?,
-            branding_override_json: branding_raw.as_deref().map(serde_json::from_str).transpose()?,
+            branding_override_json: branding_raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
             max_devices: r.get(9),
             created_at: parse_dt(&r.get::<String, _>(10)),
         })
@@ -534,7 +544,10 @@ impl Database {
             session_policy: serde_json::from_str(&r.get::<String, _>(5))?,
             dns_policy: serde_json::from_str(&r.get::<String, _>(6))?,
             posture_policy: serde_json::from_str(&r.get::<String, _>(7))?,
-            branding_override_json: branding_raw.as_deref().map(serde_json::from_str).transpose()?,
+            branding_override_json: branding_raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
             max_devices: r.get(9),
             created_at: parse_dt(&r.get::<String, _>(10)),
         })
@@ -611,7 +624,10 @@ impl Database {
                 Ok(row.map(|r| Self::map_user_sqlite(&r)))
             }
             DbPool::Postgres(p) => {
-                let row = sqlx::query(&pg_sql(sql)).bind(&norm).fetch_optional(p).await?;
+                let row = sqlx::query(&pg_sql(sql))
+                    .bind(&norm)
+                    .fetch_optional(p)
+                    .await?;
                 Ok(row.map(|r| Self::map_user_pg(&r)))
             }
         }
@@ -649,7 +665,10 @@ impl Database {
         }
     }
 
-    pub async fn list_tenant_users(&self, tenant_id: &str) -> Result<Vec<(UserRecord, UserTenantMembership)>> {
+    pub async fn list_tenant_users(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<(UserRecord, UserTenantMembership)>> {
         let sql = "SELECT u.id, u.email, u.display_name, u.password_hash, u.auth_source, u.oidc_subject, u.is_global_admin, u.totp_secret_enc, u.totp_enabled, u.recovery_codes_json, u.token_version, u.disabled, u.created_at, \
                    t.name, t.slug, r.id, r.name, r.permissions_json, ut.is_default \
                    FROM user_tenants ut \
@@ -679,7 +698,10 @@ impl Database {
                     .collect()
             }
             DbPool::Postgres(p) => {
-                let rows = sqlx::query(&pg_sql(sql)).bind(tenant_id).fetch_all(p).await?;
+                let rows = sqlx::query(&pg_sql(sql))
+                    .bind(tenant_id)
+                    .fetch_all(p)
+                    .await?;
                 rows.into_iter()
                     .map(|r| {
                         let user = Self::map_user_pg(&r);
@@ -787,13 +809,22 @@ impl Database {
     }
 
     pub async fn set_user_password(&self, user_id: &str, new_hash: &str) -> Result<()> {
-        let sql = "UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?";
+        let sql =
+            "UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?";
         match &self.pool {
             DbPool::Sqlite(p) => {
-                sqlx::query(sql).bind(new_hash).bind(user_id).execute(p).await?;
+                sqlx::query(sql)
+                    .bind(new_hash)
+                    .bind(user_id)
+                    .execute(p)
+                    .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(new_hash).bind(user_id).execute(p).await?;
+                sqlx::query(&pg_sql(sql))
+                    .bind(new_hash)
+                    .bind(user_id)
+                    .execute(p)
+                    .await?;
             }
         }
         Ok(())
@@ -842,10 +873,20 @@ impl Database {
         let sql = "UPDATE users SET disabled = ?, is_global_admin = ?, token_version = token_version + 1 WHERE id = ?";
         match &self.pool {
             DbPool::Sqlite(p) => {
-                sqlx::query(sql).bind(dis).bind(ga).bind(user_id).execute(p).await?;
+                sqlx::query(sql)
+                    .bind(dis)
+                    .bind(ga)
+                    .bind(user_id)
+                    .execute(p)
+                    .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(dis).bind(ga).bind(user_id).execute(p).await?;
+                sqlx::query(&pg_sql(sql))
+                    .bind(dis)
+                    .bind(ga)
+                    .bind(user_id)
+                    .execute(p)
+                    .await?;
             }
         }
         Ok(())
@@ -855,7 +896,10 @@ impl Database {
         let sql = "SELECT id, tenant_id, name, description, permissions_json, is_builtin, created_at FROM roles WHERE tenant_id IS NULL OR tenant_id = ? ORDER BY is_builtin DESC, name ASC";
         match &self.pool {
             DbPool::Sqlite(p) => {
-                let rows = sqlx::query(sql).bind(tenant_id.unwrap_or("")).fetch_all(p).await?;
+                let rows = sqlx::query(sql)
+                    .bind(tenant_id.unwrap_or(""))
+                    .fetch_all(p)
+                    .await?;
                 rows.into_iter()
                     .map(|r| {
                         Ok(RoleRecord {
@@ -871,7 +915,10 @@ impl Database {
                     .collect()
             }
             DbPool::Postgres(p) => {
-                let rows = sqlx::query(&pg_sql(sql)).bind(tenant_id.unwrap_or("")).fetch_all(p).await?;
+                let rows = sqlx::query(&pg_sql(sql))
+                    .bind(tenant_id.unwrap_or(""))
+                    .fetch_all(p)
+                    .await?;
                 rows.into_iter()
                     .map(|r| {
                         Ok(RoleRecord {
@@ -885,6 +932,58 @@ impl Database {
                         })
                     })
                     .collect()
+            }
+        }
+    }
+
+    pub async fn get_role_by_id(&self, id: &str) -> Result<Option<RoleRecord>> {
+        let sql = "SELECT id, tenant_id, name, description, permissions_json, is_builtin, created_at FROM roles WHERE id = ?";
+        let map_row = |id: String,
+                       tenant_id: Option<String>,
+                       name: String,
+                       description: String,
+                       perms: String,
+                       builtin: i32,
+                       created: String|
+         -> Result<RoleRecord> {
+            Ok(RoleRecord {
+                id,
+                tenant_id,
+                name,
+                description,
+                permissions: serde_json::from_str(&perms)?,
+                is_builtin: builtin != 0,
+                created_at: parse_dt(&created),
+            })
+        };
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                let Some(r) = sqlx::query(sql).bind(id).fetch_optional(p).await? else {
+                    return Ok(None);
+                };
+                Ok(Some(map_row(
+                    r.get(0),
+                    r.get(1),
+                    r.get(2),
+                    r.get(3),
+                    r.get(4),
+                    r.get(5),
+                    r.get(6),
+                )?))
+            }
+            DbPool::Postgres(p) => {
+                let Some(r) = sqlx::query(&pg_sql(sql)).bind(id).fetch_optional(p).await? else {
+                    return Ok(None);
+                };
+                Ok(Some(map_row(
+                    r.get(0),
+                    r.get(1),
+                    r.get(2),
+                    r.get(3),
+                    r.get(4),
+                    r.get(5),
+                    r.get(6),
+                )?))
             }
         }
     }
@@ -898,7 +997,9 @@ impl Database {
         permissions: &[Permission],
     ) -> Result<RoleRecord> {
         let rec = RoleRecord {
-            id: id.map(|s| s.to_string()).unwrap_or_else(|| Uuid::new_v4().to_string()),
+            id: id
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
             tenant_id: tenant_id.map(|s| s.to_string()),
             name: name.trim().to_string(),
             description: description.trim().to_string(),
@@ -1072,10 +1173,20 @@ impl Database {
         let sql = "UPDATE passkeys SET passkey_json = ?, last_used_at = ? WHERE id = ?";
         match &self.pool {
             DbPool::Sqlite(p) => {
-                sqlx::query(sql).bind(passkey_json).bind(&now).bind(id).execute(p).await?;
+                sqlx::query(sql)
+                    .bind(passkey_json)
+                    .bind(&now)
+                    .bind(id)
+                    .execute(p)
+                    .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(passkey_json).bind(&now).bind(id).execute(p).await?;
+                sqlx::query(&pg_sql(sql))
+                    .bind(passkey_json)
+                    .bind(&now)
+                    .bind(id)
+                    .execute(p)
+                    .await?;
             }
         }
         Ok(())
@@ -1085,10 +1196,18 @@ impl Database {
         let sql = "DELETE FROM passkeys WHERE id = ? AND user_id = ?";
         match &self.pool {
             DbPool::Sqlite(p) => {
-                sqlx::query(sql).bind(passkey_id).bind(user_id).execute(p).await?;
+                sqlx::query(sql)
+                    .bind(passkey_id)
+                    .bind(user_id)
+                    .execute(p)
+                    .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(passkey_id).bind(user_id).execute(p).await?;
+                sqlx::query(&pg_sql(sql))
+                    .bind(passkey_id)
+                    .bind(user_id)
+                    .execute(p)
+                    .await?;
             }
         }
         Ok(())
@@ -1148,7 +1267,10 @@ impl Database {
         Ok(rec)
     }
 
-    pub async fn get_web_session_by_hash(&self, token_hash: &str) -> Result<Option<WebSessionRecord>> {
+    pub async fn get_web_session_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<WebSessionRecord>> {
         let sql = "SELECT id, user_id, token_hash, mfa_verified, ip, user_agent, expires_at, created_at FROM web_sessions WHERE token_hash = ?";
         match &self.pool {
             DbPool::Sqlite(p) => {
@@ -1165,7 +1287,10 @@ impl Database {
                 }))
             }
             DbPool::Postgres(p) => {
-                let row = sqlx::query(&pg_sql(sql)).bind(token_hash).fetch_optional(p).await?;
+                let row = sqlx::query(&pg_sql(sql))
+                    .bind(token_hash)
+                    .fetch_optional(p)
+                    .await?;
                 Ok(row.map(|r| WebSessionRecord {
                     id: r.get(0),
                     user_id: r.get(1),
@@ -1225,7 +1350,23 @@ impl Database {
                 sqlx::query(sql).bind(session_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(session_id).execute(p).await?;
+                sqlx::query(&pg_sql(sql))
+                    .bind(session_id)
+                    .execute(p)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn delete_web_sessions_for_user(&self, user_id: &str) -> Result<()> {
+        let sql = "DELETE FROM web_sessions WHERE user_id = ?";
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                sqlx::query(sql).bind(user_id).execute(p).await?;
+            }
+            DbPool::Postgres(p) => {
+                sqlx::query(&pg_sql(sql)).bind(user_id).execute(p).await?;
             }
         }
         Ok(())
@@ -1293,7 +1434,11 @@ impl Database {
                 sqlx::query(upd).bind(&now).bind(&id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(upd)).bind(&now).bind(&id).execute(p).await?;
+                sqlx::query(&pg_sql(upd))
+                    .bind(&now)
+                    .bind(&id)
+                    .execute(p)
+                    .await?;
             }
         }
         Ok(Some(user_id))
@@ -1419,10 +1564,7 @@ impl Database {
     // Enrollment Tokens (User-bound OR Floating Empty User Slot)
     // =========================================================================
 
-    pub async fn create_enrollment_token(
-        &self,
-        rec: &EnrollmentTokenRecord,
-    ) -> Result<()> {
+    pub async fn create_enrollment_token(&self, rec: &EnrollmentTokenRecord) -> Result<()> {
         let auto_app: i32 = if rec.auto_approve { 1 } else { 0 };
         let esc: i32 = if rec.allow_escape { 1 } else { 0 };
         let exit: i32 = if rec.allow_exit { 1 } else { 0 };
@@ -1472,7 +1614,10 @@ impl Database {
         Ok(())
     }
 
-    pub async fn list_enrollment_tokens(&self, tenant_id: &str) -> Result<Vec<EnrollmentTokenRecord>> {
+    pub async fn list_enrollment_tokens(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<EnrollmentTokenRecord>> {
         let sql = "SELECT id, tenant_id, bound_user_id, label, token_hash, token_ciphertext_enc, max_uses, use_count, auto_approve, allow_escape, allow_exit, expires_at, revoked_at, created_by, created_at FROM enrollment_tokens WHERE tenant_id = ? ORDER BY created_at DESC";
         match &self.pool {
             DbPool::Sqlite(p) => Ok(sqlx::query(sql)
@@ -1523,14 +1668,25 @@ impl Database {
         if tok.max_uses > 0 && tok.use_count >= tok.max_uses {
             return Ok(None);
         }
-        let upd = "UPDATE enrollment_tokens SET use_count = use_count + 1 WHERE id = ?";
-        match &self.pool {
-            DbPool::Sqlite(p) => {
-                sqlx::query(upd).bind(&tok.id).execute(p).await?;
-            }
-            DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(upd)).bind(&tok.id).execute(p).await?;
-            }
+        // Conditional update so two enrollments cannot both pass the use_count check.
+        let now = Utc::now().to_rfc3339();
+        let upd = "UPDATE enrollment_tokens SET use_count = use_count + 1 WHERE id = ? AND revoked_at IS NULL AND (max_uses <= 0 OR use_count < max_uses) AND (expires_at IS NULL OR expires_at > ?)";
+        let affected = match &self.pool {
+            DbPool::Sqlite(p) => sqlx::query(upd)
+                .bind(&tok.id)
+                .bind(&now)
+                .execute(p)
+                .await?
+                .rows_affected(),
+            DbPool::Postgres(p) => sqlx::query(&pg_sql(upd))
+                .bind(&tok.id)
+                .bind(&now)
+                .execute(p)
+                .await?
+                .rows_affected(),
+        };
+        if affected == 0 {
+            return Ok(None);
         }
         Ok(Some(tok))
     }
@@ -1540,10 +1696,18 @@ impl Database {
         let sql = "UPDATE enrollment_tokens SET revoked_at = ? WHERE id = ?";
         match &self.pool {
             DbPool::Sqlite(p) => {
-                sqlx::query(sql).bind(&now).bind(token_id).execute(p).await?;
+                sqlx::query(sql)
+                    .bind(&now)
+                    .bind(token_id)
+                    .execute(p)
+                    .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(&now).bind(token_id).execute(p).await?;
+                sqlx::query(&pg_sql(sql))
+                    .bind(&now)
+                    .bind(token_id)
+                    .execute(p)
+                    .await?;
             }
         }
         Ok(())
@@ -1835,7 +1999,10 @@ impl Database {
             last_seen_at: opt_dt(r.get(18)),
             last_activity_at: opt_dt(r.get(19)),
             last_endpoint: r.get(20),
-            posture_json: posture_raw.as_deref().map(serde_json::from_str).transpose()?,
+            posture_json: posture_raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
             posture_ok: r.get::<i32, _>(22) != 0,
             created_at: parse_dt(&r.get::<String, _>(23)),
         })
@@ -1865,7 +2032,10 @@ impl Database {
             last_seen_at: opt_dt(r.get(18)),
             last_activity_at: opt_dt(r.get(19)),
             last_endpoint: r.get(20),
-            posture_json: posture_raw.as_deref().map(serde_json::from_str).transpose()?,
+            posture_json: posture_raw
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
             posture_ok: r.get::<i32, _>(22) != 0,
             created_at: parse_dt(&r.get::<String, _>(23)),
         })
@@ -1937,7 +2107,10 @@ impl Database {
         Ok(())
     }
 
-    pub async fn get_active_vpn_session(&self, device_id: &str) -> Result<Option<VpnSessionRecord>> {
+    pub async fn get_active_vpn_session(
+        &self,
+        device_id: &str,
+    ) -> Result<Option<VpnSessionRecord>> {
         let sql = "SELECT id, device_id, user_id, tenant_id, auth_method, mfa_verified, started_at, last_activity_at, idle_expires_at, hard_expires_at, warned_at, revoked_at FROM vpn_sessions WHERE device_id = ? AND revoked_at IS NULL ORDER BY started_at DESC LIMIT 1";
         match &self.pool {
             DbPool::Sqlite(p) => Ok(sqlx::query(sql)
@@ -1981,10 +2154,20 @@ impl Database {
         let sql = "UPDATE vpn_sessions SET last_activity_at = ?, idle_expires_at = COALESCE(?, idle_expires_at) WHERE id = ?";
         match &self.pool {
             DbPool::Sqlite(p) => {
-                sqlx::query(sql).bind(&now).bind(&idle).bind(session_id).execute(p).await?;
+                sqlx::query(sql)
+                    .bind(&now)
+                    .bind(&idle)
+                    .bind(session_id)
+                    .execute(p)
+                    .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(&now).bind(&idle).bind(session_id).execute(p).await?;
+                sqlx::query(&pg_sql(sql))
+                    .bind(&now)
+                    .bind(&idle)
+                    .bind(session_id)
+                    .execute(p)
+                    .await?;
             }
         }
         Ok(())
@@ -1995,10 +2178,18 @@ impl Database {
         let sql = "UPDATE vpn_sessions SET warned_at = ? WHERE id = ?";
         match &self.pool {
             DbPool::Sqlite(p) => {
-                sqlx::query(sql).bind(&now).bind(session_id).execute(p).await?;
+                sqlx::query(sql)
+                    .bind(&now)
+                    .bind(session_id)
+                    .execute(p)
+                    .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(&now).bind(session_id).execute(p).await?;
+                sqlx::query(&pg_sql(sql))
+                    .bind(&now)
+                    .bind(session_id)
+                    .execute(p)
+                    .await?;
             }
         }
         Ok(())
@@ -2009,10 +2200,18 @@ impl Database {
         let sql = "UPDATE vpn_sessions SET revoked_at = ? WHERE id = ?";
         match &self.pool {
             DbPool::Sqlite(p) => {
-                sqlx::query(sql).bind(&now).bind(session_id).execute(p).await?;
+                sqlx::query(sql)
+                    .bind(&now)
+                    .bind(session_id)
+                    .execute(p)
+                    .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(&now).bind(session_id).execute(p).await?;
+                sqlx::query(&pg_sql(sql))
+                    .bind(&now)
+                    .bind(session_id)
+                    .execute(p)
+                    .await?;
             }
         }
         Ok(())
@@ -2110,25 +2309,31 @@ impl Database {
         self.fetch_device_auth(sql, device_code_hash).await
     }
 
-    async fn fetch_device_auth(&self, sql: &str, param: &str) -> Result<Option<DeviceAuthRequestRecord>> {
+    async fn fetch_device_auth(
+        &self,
+        sql: &str,
+        param: &str,
+    ) -> Result<Option<DeviceAuthRequestRecord>> {
         match &self.pool {
-            DbPool::Sqlite(p) => Ok(sqlx::query(sql)
-                .bind(param)
-                .fetch_optional(p)
-                .await?
-                .map(|r| DeviceAuthRequestRecord {
-                    id: r.get(0),
-                    device_id: r.get(1),
-                    user_code: r.get(2),
-                    device_code_hash: r.get(3),
-                    state: r.get(4),
-                    tenant_id: r.get(5),
-                    user_id: r.get(6),
-                    auth_method: r.get(7),
-                    mfa_verified: r.get::<i32, _>(8) != 0,
-                    expires_at: parse_dt(&r.get::<String, _>(9)),
-                    created_at: parse_dt(&r.get::<String, _>(10)),
-                })),
+            DbPool::Sqlite(p) => {
+                Ok(sqlx::query(sql)
+                    .bind(param)
+                    .fetch_optional(p)
+                    .await?
+                    .map(|r| DeviceAuthRequestRecord {
+                        id: r.get(0),
+                        device_id: r.get(1),
+                        user_code: r.get(2),
+                        device_code_hash: r.get(3),
+                        state: r.get(4),
+                        tenant_id: r.get(5),
+                        user_id: r.get(6),
+                        auth_method: r.get(7),
+                        mfa_verified: r.get::<i32, _>(8) != 0,
+                        expires_at: parse_dt(&r.get::<String, _>(9)),
+                        created_at: parse_dt(&r.get::<String, _>(10)),
+                    }))
+            }
             DbPool::Postgres(p) => Ok(sqlx::query(&pg_sql(sql))
                 .bind(param)
                 .fetch_optional(p)
@@ -2294,7 +2499,11 @@ impl Database {
                 sqlx::query(sql).bind(id).bind(tenant_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(id).bind(tenant_id).execute(p).await?;
+                sqlx::query(&pg_sql(sql))
+                    .bind(id)
+                    .bind(tenant_id)
+                    .execute(p)
+                    .await?;
             }
         }
         Ok(())
@@ -2397,7 +2606,11 @@ impl Database {
                 sqlx::query(sql).bind(id).bind(tenant_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(id).bind(tenant_id).execute(p).await?;
+                sqlx::query(&pg_sql(sql))
+                    .bind(id)
+                    .bind(tenant_id)
+                    .execute(p)
+                    .await?;
             }
         }
         Ok(())
@@ -2496,7 +2709,8 @@ impl Database {
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<()> {
         let exp = expires_at.map(|d| d.to_rfc3339());
-        let sql = "UPDATE jit_requests SET status = ?, approved_by = ?, expires_at = ? WHERE id = ?";
+        let sql =
+            "UPDATE jit_requests SET status = ?, approved_by = ?, expires_at = ? WHERE id = ?";
         match &self.pool {
             DbPool::Sqlite(p) => {
                 sqlx::query(sql)
@@ -2668,7 +2882,10 @@ impl Database {
         Ok(())
     }
 
-    pub async fn list_wg_static_configs(&self, tenant_id: &str) -> Result<Vec<WgStaticConfigRecord>> {
+    pub async fn list_wg_static_configs(
+        &self,
+        tenant_id: &str,
+    ) -> Result<Vec<WgStaticConfigRecord>> {
         let sql = "SELECT id, tenant_id, user_id, name, wg_public_key, overlay_ip, allowed_ips, expires_at, revoked_at, created_at FROM wg_static_configs WHERE tenant_id = ? ORDER BY created_at DESC";
         match &self.pool {
             DbPool::Sqlite(p) => Ok(sqlx::query(sql)
@@ -2715,10 +2932,20 @@ impl Database {
         let sql = "UPDATE wg_static_configs SET revoked_at = ? WHERE id = ? AND tenant_id = ?";
         match &self.pool {
             DbPool::Sqlite(p) => {
-                sqlx::query(sql).bind(&now).bind(id).bind(tenant_id).execute(p).await?;
+                sqlx::query(sql)
+                    .bind(&now)
+                    .bind(id)
+                    .bind(tenant_id)
+                    .execute(p)
+                    .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(&now).bind(id).bind(tenant_id).execute(p).await?;
+                sqlx::query(&pg_sql(sql))
+                    .bind(&now)
+                    .bind(id)
+                    .bind(tenant_id)
+                    .execute(p)
+                    .await?;
             }
         }
         Ok(())
@@ -2748,16 +2975,18 @@ impl Database {
 
         let (prev_seq, prev_hash): (i64, String) = match &self.pool {
             DbPool::Sqlite(p) => {
-                let row = sqlx::query("SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1")
-                    .fetch_optional(p)
-                    .await?;
+                let row =
+                    sqlx::query("SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1")
+                        .fetch_optional(p)
+                        .await?;
                 row.map(|r| (r.get(0), r.get(1)))
                     .unwrap_or((0, "GENESIS".to_string()))
             }
             DbPool::Postgres(p) => {
-                let row = sqlx::query("SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1")
-                    .fetch_optional(p)
-                    .await?;
+                let row =
+                    sqlx::query("SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1")
+                        .fetch_optional(p)
+                        .await?;
                 row.map(|r| (r.get(0), r.get(1)))
                     .unwrap_or((0, "GENESIS".to_string()))
             }
@@ -2880,7 +3109,11 @@ impl Database {
             DbPool::Postgres(p) => {
                 let psql = pg_sql(sql);
                 let rows = if let Some(tid) = bind_tenant {
-                    sqlx::query(&psql).bind(tid).bind(limit).fetch_all(p).await?
+                    sqlx::query(&psql)
+                        .bind(tid)
+                        .bind(limit)
+                        .fetch_all(p)
+                        .await?
                 } else {
                     sqlx::query(&psql).bind(limit).fetch_all(p).await?
                 };
@@ -2907,7 +3140,10 @@ impl Database {
         }
     }
 
-    pub async fn verify_audit_chain(&self, vault: &SecretVault) -> Result<(bool, usize, Option<i64>)> {
+    pub async fn verify_audit_chain(
+        &self,
+        vault: &SecretVault,
+    ) -> Result<(bool, usize, Option<i64>)> {
         let sql = "SELECT seq, id, tenant_id, actor_email, action, target_type, target_id, details_json, prev_hash, entry_hash, created_at FROM audit_logs ORDER BY seq ASC";
         let rows: Vec<(
             i64,
@@ -2965,7 +3201,20 @@ impl Database {
         };
 
         let mut expected_prev = "GENESIS".to_string();
-        for (seq, id, tid, actor_email, action, ttype, target_id, details_str, prev_hash, entry_hash, created_str) in &rows {
+        for (
+            seq,
+            id,
+            tid,
+            actor_email,
+            action,
+            ttype,
+            target_id,
+            details_str,
+            prev_hash,
+            entry_hash,
+            created_str,
+        ) in &rows
+        {
             if prev_hash != &expected_prev {
                 return Ok((false, rows.len(), Some(*seq)));
             }
@@ -3151,8 +3400,14 @@ mod tests {
         let vault = SecretVault::load_or_create(&tmp).unwrap();
         let db = Database::connect(None, &tmp).await.unwrap();
 
-        let t1 = db.create_tenant("Acme Corp", "acme", None, 250).await.unwrap();
-        let t2 = db.create_tenant("Beta LLC", "beta", None, 250).await.unwrap();
+        let t1 = db
+            .create_tenant("Acme Corp", "acme", None, 250)
+            .await
+            .unwrap();
+        let t2 = db
+            .create_tenant("Beta LLC", "beta", None, 250)
+            .await
+            .unwrap();
         assert_eq!(t1.overlay_cidr, "100.64.0.0/16");
         assert_eq!(t2.overlay_cidr, "100.65.0.0/16");
 
@@ -3168,7 +3423,10 @@ mod tests {
         assert_eq!(memberships.len(), 1);
         assert_eq!(memberships[0].tenant_slug, "acme");
 
-        let ip1 = db.allocate_device_ip(&t1.id, &t1.overlay_cidr).await.unwrap();
+        let ip1 = db
+            .allocate_device_ip(&t1.id, &t1.overlay_cidr)
+            .await
+            .unwrap();
         assert_eq!(ip1, "100.64.0.2");
 
         db.append_audit(

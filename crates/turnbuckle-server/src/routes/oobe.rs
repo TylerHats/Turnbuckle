@@ -117,18 +117,28 @@ pub async fn test_proxy_setup(
                 .unwrap_or_else(|| "No X-Forwarded-For header seen on this request.".to_string()),
         });
         if let Ok(u) = &parsed_url {
-            let host_matches = u.host_str().map(|h| cinfo.host.starts_with(h)).unwrap_or(false);
+            let host_matches = u
+                .host_str()
+                .map(|h| cinfo.host.starts_with(h))
+                .unwrap_or(false);
             checks.push(ProxySelfTestCheck {
                 name: "Host Header Alignment".to_string(),
                 ok: host_matches,
-                detail: format!("Request Host '{}' vs Public URL host '{}'", cinfo.host, u.host_str().unwrap_or("")),
+                detail: format!(
+                    "Request Host '{}' vs Public URL host '{}'",
+                    cinfo.host,
+                    u.host_str().unwrap_or("")
+                ),
             });
         }
     } else {
         checks.push(ProxySelfTestCheck {
             name: "Direct Listener Mode".to_string(),
             ok: true,
-            detail: format!("Serving directly without reverse proxy header rewriting (client IP: {}).", cinfo.ip),
+            detail: format!(
+                "Serving directly without reverse proxy header rewriting (client IP: {}).",
+                cinfo.ip
+            ),
         });
     }
 
@@ -197,7 +207,8 @@ pub async fn test_smtp_setup(
     )
     .await
     {
-        Ok(_) => Json(serde_json::json!({ "ok": true, "message": "Test email delivered." })).into_response(),
+        Ok(_) => Json(serde_json::json!({ "ok": true, "message": "Test email delivered." }))
+            .into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "ok": false, "error": e.to_string() })),
@@ -226,6 +237,7 @@ pub async fn complete_oobe(
     State(state): State<AppState>,
     Json(req): Json<CompleteOobeReq>,
 ) -> impl IntoResponse {
+    let _guard = state.oobe_lock.lock().await;
     if *state.oobe_completed.read().await {
         return (
             StatusCode::CONFLICT,
@@ -273,7 +285,12 @@ pub async fn complete_oobe(
 
         let tenant = state
             .db
-            .create_tenant(&req.initial_tenant_name, &req.initial_tenant_slug, None, 500)
+            .create_tenant(
+                &req.initial_tenant_name,
+                &req.initial_tenant_slug,
+                None,
+                500,
+            )
             .await?;
         let user = state
             .db

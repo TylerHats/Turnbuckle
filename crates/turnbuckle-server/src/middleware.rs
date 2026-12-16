@@ -91,10 +91,7 @@ pub fn extract_client_info(
 pub async fn security_headers_middleware(req: Request<Body>, next: Next) -> Response {
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
-    headers.insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        "nosniff".parse().unwrap(),
-    );
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
     headers.insert(header::X_FRAME_OPTIONS, "DENY".parse().unwrap());
     headers.insert(
         header::REFERRER_POLICY,
@@ -105,6 +102,18 @@ pub async fn security_headers_middleware(req: Request<Body>, next: Next) -> Resp
         header::CONTENT_SECURITY_POLICY,
         "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-src https://challenges.cloudflare.com; object-src 'none'; base-uri 'self'; frame-ancestors 'none'".parse().unwrap(),
     );
+    headers.insert(
+        header::STRICT_TRANSPORT_SECURITY,
+        "max-age=15552000".parse().unwrap(),
+    );
+    headers.insert(
+        "permissions-policy",
+        "camera=(), microphone=(), geolocation=(), payment=()"
+            .parse()
+            .unwrap(),
+    );
+    headers.insert("cross-origin-opener-policy", "same-origin".parse().unwrap());
+    headers.insert("x-dns-prefetch-control", "off".parse().unwrap());
     resp
 }
 
@@ -161,7 +170,10 @@ impl AuthContext {
     }
 
     pub fn accessible_tenant_ids(&self) -> BTreeSet<String> {
-        self.memberships.iter().map(|m| m.tenant_id.clone()).collect()
+        self.memberships
+            .iter()
+            .map(|m| m.tenant_id.clone())
+            .collect()
     }
 }
 
@@ -210,15 +222,19 @@ pub async fn authenticate_request(
 
     if from_cookie && require_csrf_on_mutation && is_mutating_method(method) {
         let proxy = state.proxy_settings.read().await;
-        if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
-            let expected_origin = origin_of(&proxy.public_url);
-            let req_origin = format!("{}://{}", cinfo.proto, cinfo.host);
-            if origin != expected_origin && origin != req_origin {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({ "error": "csrf_origin_mismatch" })),
-                ));
-            }
+        let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "csrf_origin_required" })),
+            ));
+        };
+        let expected_origin = origin_of(&proxy.public_url);
+        let req_origin = format!("{}://{}", cinfo.proto, cinfo.host);
+        if origin != expected_origin && origin != req_origin {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "csrf_origin_mismatch" })),
+            ));
         }
     }
 
@@ -268,7 +284,10 @@ pub async fn authenticate_request(
 }
 
 fn is_mutating_method(m: &Method) -> bool {
-    matches!(*m, Method::POST | Method::PUT | Method::PATCH | Method::DELETE)
+    matches!(
+        *m,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    )
 }
 
 fn origin_of(url_str: &str) -> String {

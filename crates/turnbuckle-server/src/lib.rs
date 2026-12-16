@@ -21,15 +21,17 @@ use tokio::sync::{RwLock, Semaphore};
 use tracing::{error, info};
 use turnbuckle_crypto::SecretVault;
 use turnbuckle_db::Database;
-use turnbuckle_proto::{BrandingConfig, ControlWsMessage, DeviceState, RelayNetworkConfig, SessionAuthMode};
+use turnbuckle_proto::{
+    BrandingConfig, ControlWsMessage, DeviceState, RelayNetworkConfig, SessionAuthMode,
+};
 use turnbuckle_relay::RelayManager;
 
 use middleware::{oobe_gate_middleware, security_headers_middleware};
 use routes::{admin, agent, auth, downloads, oobe, self_service, tenants};
 use services::{backup, peermap};
 use state::{
-    AppState, BackupScheduleSettings, ControlHub, DownloadSafetySettings, ProxySettings, RateLimiter,
-    ServerRelayOracle,
+    AppState, BackupScheduleSettings, ControlHub, DownloadSafetySettings, ProxySettings,
+    RateLimiter, ServerRelayOracle,
 };
 
 pub struct ServerConfig {
@@ -91,6 +93,8 @@ pub async fn build_app_state(cfg: &ServerConfig) -> anyhow::Result<AppState> {
         pending_webauthn_reg: Arc::new(RwLock::new(HashMap::new())),
         pending_webauthn_auth: Arc::new(RwLock::new(HashMap::new())),
         pending_download_tickets: Arc::new(RwLock::new(HashMap::new())),
+        pending_totp: Arc::new(RwLock::new(HashMap::new())),
+        oobe_lock: Arc::new(tokio::sync::Mutex::new(())),
         http_client: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()?,
@@ -122,15 +126,31 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/auth/totp/begin", post(auth::totp_begin))
         .route("/auth/totp/confirm", post(auth::totp_confirm))
         .route("/auth/totp/disable", post(auth::totp_disable))
-        .route("/auth/passkey/register/begin", post(auth::passkey_register_begin))
-        .route("/auth/passkey/register/finish", post(auth::passkey_register_finish))
+        .route(
+            "/auth/passkey/register/begin",
+            post(auth::passkey_register_begin),
+        )
+        .route(
+            "/auth/passkey/register/finish",
+            post(auth::passkey_register_finish),
+        )
         .route("/auth/passkey/login/begin", post(auth::passkey_login_begin))
-        .route("/auth/passkey/login/finish", post(auth::passkey_login_finish))
+        .route(
+            "/auth/passkey/login/finish",
+            post(auth::passkey_login_finish),
+        )
         .route("/auth/oidc/start", get(auth::oidc_start))
         .route("/auth/oidc/callback", get(auth::oidc_callback))
-        .route("/auth/password-reset/request", post(auth::request_password_reset))
-        .route("/auth/password-reset/confirm", post(auth::confirm_password_reset))
+        .route(
+            "/auth/password-reset/request",
+            post(auth::request_password_reset),
+        )
+        .route(
+            "/auth/password-reset/confirm",
+            post(auth::confirm_password_reset),
+        )
         .route("/auth/device/start", post(auth::device_auth_start))
+        .route("/auth/device/lookup", get(auth::device_auth_lookup))
         .route("/auth/device/approve", post(auth::device_auth_approve))
         .route("/auth/device/poll", get(auth::device_auth_poll))
         // Agent endpoints
@@ -139,35 +159,106 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/agent/enroll", post(agent::enroll_device))
         .route("/agent/switch-tenant", post(agent::switch_device_tenant))
         // Public & pre-keyed downloads
-        .route("/public/download/meta", get(downloads::get_public_download_meta))
-        .route("/public/download/pow-challenge", get(downloads::get_pow_challenge))
-        .route("/public/download/authorize", post(downloads::authorize_public_download))
-        .route("/public/download/file/:os/:arch", get(downloads::download_public_file))
-        .route("/public/download/prekeyed/:token/:os/:arch", get(downloads::download_prekeyed_file))
+        .route(
+            "/public/download/meta",
+            get(downloads::get_public_download_meta),
+        )
+        .route(
+            "/public/download/pow-challenge",
+            get(downloads::get_pow_challenge),
+        )
+        .route(
+            "/public/download/authorize",
+            post(downloads::authorize_public_download),
+        )
+        .route(
+            "/public/download/file/:os/:arch",
+            get(downloads::download_public_file),
+        )
+        .route(
+            "/public/download/prekeyed/:token/:os/:arch",
+            get(downloads::download_prekeyed_file),
+        )
         // Self-service
         .route("/self/devices", get(self_service::list_my_devices))
-        .route("/self/wg-configs", post(self_service::create_standard_wg_config))
-        .route("/self/wg-configs/:tenant_id", get(self_service::list_my_wg_configs))
-        .route("/self/wg-configs/:tenant_id/:cfg_id", delete(self_service::revoke_my_wg_config))
+        .route(
+            "/self/wg-configs",
+            post(self_service::create_standard_wg_config),
+        )
+        .route(
+            "/self/wg-configs/:tenant_id",
+            get(self_service::list_my_wg_configs),
+        )
+        .route(
+            "/self/wg-configs/:tenant_id/:cfg_id",
+            delete(self_service::revoke_my_wg_config),
+        )
         .route("/self/jit", post(self_service::submit_jit_request))
         .route("/self/sessions", get(self_service::list_my_sessions))
-        .route("/self/sessions/:id", delete(self_service::delete_my_session))
-        .route("/self/passkeys/:id", delete(self_service::delete_my_passkey))
+        .route(
+            "/self/sessions/:id",
+            delete(self_service::delete_my_session),
+        )
+        .route(
+            "/self/passkeys/:id",
+            delete(self_service::delete_my_passkey),
+        )
         // Tenants
-        .route("/tenants", get(tenants::list_tenants).post(tenants::create_tenant))
-        .route("/tenants/:tenant_id", get(tenants::get_tenant_detail).put(tenants::update_tenant).delete(tenants::delete_tenant))
-        .route("/tenants/:tenant_id/users", get(tenants::list_tenant_users).post(tenants::add_tenant_user))
-        .route("/tenants/:tenant_id/roles", get(tenants::list_tenant_roles).post(tenants::upsert_tenant_role))
-        .route("/tenants/:tenant_id/devices", get(tenants::list_tenant_devices))
-        .route("/tenants/:tenant_id/devices/:device_id", put(tenants::update_tenant_device).delete(tenants::delete_tenant_device))
-        .route("/tenants/:tenant_id/enrollment-tokens", get(tenants::list_enrollment_tokens).post(tenants::create_enrollment_token))
-        .route("/tenants/:tenant_id/enrollment-tokens/:token_id", delete(tenants::revoke_enrollment_token))
-        .route("/tenants/:tenant_id/acls", get(tenants::list_acl_rules).post(tenants::upsert_acl_rule))
-        .route("/tenants/:tenant_id/acls/:rule_id", delete(tenants::delete_acl_rule))
-        .route("/tenants/:tenant_id/resources", get(tenants::list_fqdn_resources).post(tenants::upsert_fqdn_resource))
-        .route("/tenants/:tenant_id/resources/:res_id", delete(tenants::delete_fqdn_resource))
+        .route(
+            "/tenants",
+            get(tenants::list_tenants).post(tenants::create_tenant),
+        )
+        .route(
+            "/tenants/:tenant_id",
+            get(tenants::get_tenant_detail)
+                .put(tenants::update_tenant)
+                .delete(tenants::delete_tenant),
+        )
+        .route(
+            "/tenants/:tenant_id/users",
+            get(tenants::list_tenant_users).post(tenants::add_tenant_user),
+        )
+        .route(
+            "/tenants/:tenant_id/roles",
+            get(tenants::list_tenant_roles).post(tenants::upsert_tenant_role),
+        )
+        .route(
+            "/tenants/:tenant_id/devices",
+            get(tenants::list_tenant_devices),
+        )
+        .route(
+            "/tenants/:tenant_id/devices/:device_id",
+            put(tenants::update_tenant_device).delete(tenants::delete_tenant_device),
+        )
+        .route(
+            "/tenants/:tenant_id/enrollment-tokens",
+            get(tenants::list_enrollment_tokens).post(tenants::create_enrollment_token),
+        )
+        .route(
+            "/tenants/:tenant_id/enrollment-tokens/:token_id",
+            delete(tenants::revoke_enrollment_token),
+        )
+        .route(
+            "/tenants/:tenant_id/acls",
+            get(tenants::list_acl_rules).post(tenants::upsert_acl_rule),
+        )
+        .route(
+            "/tenants/:tenant_id/acls/:rule_id",
+            delete(tenants::delete_acl_rule),
+        )
+        .route(
+            "/tenants/:tenant_id/resources",
+            get(tenants::list_fqdn_resources).post(tenants::upsert_fqdn_resource),
+        )
+        .route(
+            "/tenants/:tenant_id/resources/:res_id",
+            delete(tenants::delete_fqdn_resource),
+        )
         .route("/tenants/:tenant_id/jit", get(tenants::list_jit_requests))
-        .route("/tenants/:tenant_id/jit/:jit_id", post(tenants::decide_jit_request))
+        .route(
+            "/tenants/:tenant_id/jit/:jit_id",
+            post(tenants::decide_jit_request),
+        )
         .route("/tenants/:tenant_id/audit", get(tenants::list_tenant_audit))
         // System Admin
         .route("/admin/overview", get(admin::get_system_overview))
@@ -180,22 +271,49 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/admin/smtp", put(admin::update_smtp_settings))
         .route("/admin/smtp/test", post(admin::test_smtp_admin))
         .route("/admin/signing", put(admin::update_signing_settings))
-        .route("/admin/signing/test-connection", post(admin::test_signing_connection_admin))
-        .route("/admin/signing/test-sign", post(admin::test_signing_sign_admin))
-        .route("/admin/bridges", get(admin::list_bridges).post(admin::create_bridge))
+        .route(
+            "/admin/signing/test-connection",
+            post(admin::test_signing_connection_admin),
+        )
+        .route(
+            "/admin/signing/test-sign",
+            post(admin::test_signing_sign_admin),
+        )
+        .route(
+            "/admin/bridges",
+            get(admin::list_bridges).post(admin::create_bridge),
+        )
         .route("/admin/bridges/:bridge_id", delete(admin::delete_bridge))
-        .route("/admin/oidc", get(admin::list_oidc_providers_admin).post(admin::upsert_oidc_provider_admin))
+        .route(
+            "/admin/oidc",
+            get(admin::list_oidc_providers_admin).post(admin::upsert_oidc_provider_admin),
+        )
         .route("/admin/oidc/:id", delete(admin::delete_oidc_provider_admin))
-        .route("/admin/backups", get(admin::list_backups).post(admin::trigger_manual_backup))
-        .route("/admin/backups/schedule", put(admin::update_backup_schedule))
-        .route("/admin/backups/download/:filename", get(admin::download_backup_file))
+        .route(
+            "/admin/backups",
+            get(admin::list_backups).post(admin::trigger_manual_backup),
+        )
+        .route(
+            "/admin/backups/schedule",
+            put(admin::update_backup_schedule),
+        )
+        .route(
+            "/admin/backups/download/:filename",
+            get(admin::download_backup_file),
+        )
         .route("/admin/backups/inspect", post(admin::inspect_backup_upload))
         .route("/admin/backups/restore", post(admin::restore_backup_upload))
         .route("/admin/updates", put(admin::update_updater_settings))
         .route("/admin/updates/check", post(admin::check_updates_admin))
         .route("/admin/agent-slots", get(admin::list_agent_slots_admin))
-        .route("/admin/agent-slots/:os/:arch", post(admin::upload_agent_slot_admin))
-        .route("/admin/agent-slots/:os/:arch/rollback", post(admin::rollback_agent_slot_admin))
+        .route(
+            "/admin/agent-slots/:os/:arch",
+            post(admin::upload_agent_slot_admin),
+        )
+        .route(
+            "/admin/agent-slots/:os/:arch/rollback",
+            post(admin::rollback_agent_slot_admin),
+        )
         .route("/admin/siem", put(admin::update_siem_settings))
         .route("/admin/audit", get(admin::list_global_audit_and_verify))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
@@ -206,7 +324,10 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/ws/relay", get(agent::ws_relay_upgrade))
         .route("/branding/*file", get(serve_branding_file))
         .fallback(move |uri: Uri| serve_spa(uri, web_dir.clone()))
-        .layer(axum_mw::from_fn_with_state(state.clone(), oobe_gate_middleware))
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            oobe_gate_middleware,
+        ))
         .layer(axum_mw::from_fn(security_headers_middleware))
         .with_state(state)
 }
@@ -299,7 +420,9 @@ pub fn spawn_background_workers(state: AppState) {
                         (None, Some(h)) => Some(h),
                         (None, None) => None,
                     };
-                    let Some(exp) = exp_opt else { continue; };
+                    let Some(exp) = exp_opt else {
+                        continue;
+                    };
 
                     if now >= exp {
                         let _ = st1.db.revoke_vpn_session(&sess.id).await;
@@ -309,9 +432,14 @@ pub fn spawn_background_workers(state: AppState) {
                                 let _ = st1.db.update_device(&dev).await;
                             }
                         }
-                        if let Ok(pm) = peermap::compile_peer_map_for_device(&st1, &sess.device_id).await {
+                        if let Ok(pm) =
+                            peermap::compile_peer_map_for_device(&st1, &sess.device_id).await
+                        {
                             st1.hub
-                                .send_to_device(&sess.device_id, ControlWsMessage::PeerMapUpdate { payload: pm })
+                                .send_to_device(
+                                    &sess.device_id,
+                                    ControlWsMessage::PeerMapUpdate { payload: pm },
+                                )
                                 .await;
                         }
                         let proxy = st1.proxy_settings.read().await.clone();
@@ -319,14 +447,20 @@ pub fn spawn_background_workers(state: AppState) {
                             .send_to_device(
                                 &sess.device_id,
                                 ControlWsMessage::ReauthRequired {
-                                    reason: "VPN session expired; please re-authenticate.".to_string(),
-                                    login_url: format!("{}/device-auth", proxy.public_url.trim_end_matches('/')),
+                                    reason: "VPN session expired; please re-authenticate."
+                                        .to_string(),
+                                    login_url: format!(
+                                        "{}/device-auth",
+                                        proxy.public_url.trim_end_matches('/')
+                                    ),
                                 },
                             )
                             .await;
                     } else {
                         let secs_left = (exp - now).num_seconds().max(0) as u64;
-                        if secs_left <= tenant.session_policy.warn_before_secs && sess.warned_at.is_none() {
+                        if secs_left <= tenant.session_policy.warn_before_secs
+                            && sess.warned_at.is_none()
+                        {
                             let _ = st1.db.mark_vpn_session_warned(&sess.id).await;
                             st1.hub
                                 .send_to_device(
@@ -357,7 +491,12 @@ pub fn spawn_background_workers(state: AppState) {
                                 if next_fire <= now {
                                     last_backup_bucket = Some(minute_key);
                                     info!("Running scheduled encrypted backup");
-                                    let _ = backup::create_backup(&st1, "scheduled", sched.encrypt_archives).await;
+                                    let _ = backup::create_backup(
+                                        &st1,
+                                        "scheduled",
+                                        sched.encrypt_archives,
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -374,7 +513,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use tower::ServiceExt;
-    use turnbuckle_crypto::{generate_wireguard_keypair, sha256_hex};
+    use turnbuckle_crypto::{current_totp_code, generate_wireguard_keypair, sha256_hex};
 
     #[tokio::test]
     async fn test_full_oobe_floating_slot_reauth_and_backup_flow() {
@@ -393,7 +532,12 @@ mod tests {
         // 1. Before OOBE, /api/tenants is gated with 428
         let res = app
             .clone()
-            .oneshot(Request::builder().uri("/api/tenants").body(Body::empty()).unwrap())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tenants")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::PRECONDITION_REQUIRED);
@@ -409,19 +553,25 @@ mod tests {
             "initial_tenant_name": "Primary Tenant",
             "initial_tenant_slug": "primary"
         });
-        let res = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/oobe/complete")
-                    .header("content-type", "application/json")
-                    .body(Body::from(oobe_body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
+        let mk_oobe = |body: String| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/oobe/complete")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let (r1, r2) = tokio::join!(
+            app.clone().oneshot(mk_oobe(oobe_body.to_string())),
+            app.clone().oneshot(mk_oobe(oobe_body.to_string())),
+        );
+        let r1 = r1.unwrap();
+        let r2 = r2.unwrap();
+        let codes = [r1.status(), r2.status()];
+        assert!(
+            codes.contains(&StatusCode::OK) && codes.contains(&StatusCode::CONFLICT),
+            "concurrent OOBE statuses: {codes:?}"
+        );
 
         // 3. Login as admin and obtain session cookie
         let login_res = app
@@ -431,7 +581,9 @@ mod tests {
                     .method("POST")
                     .uri("/api/auth/login")
                     .header("content-type", "application/json")
-                    .body(Body::from(r#"{"email":"root@example.com","password":"StrongPassword!99"}"#))
+                    .body(Body::from(
+                        r#"{"email":"root@example.com","password":"StrongPassword!99"}"#,
+                    ))
                     .unwrap(),
             )
             .await
@@ -458,6 +610,7 @@ mod tests {
                     .method("POST")
                     .uri(format!("/api/tenants/{tid}/enrollment-tokens"))
                     .header("cookie", &cookie_hdr)
+                    .header("origin", "http://127.0.0.1:18080")
                     .header("content-type", "application/json")
                     .body(Body::from(r#"{"label":"Floating Kiosk","max_uses":5}"#))
                     .unwrap(),
@@ -465,7 +618,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tok_res.status(), StatusCode::OK);
-        let tok_bytes = axum::body::to_bytes(tok_res.into_body(), 1024 * 1024).await.unwrap();
+        let tok_bytes = axum::body::to_bytes(tok_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let tok_json: serde_json::Value = serde_json::from_slice(&tok_bytes).unwrap();
         let plain_tok = tok_json["plaintext_token"].as_str().unwrap().to_string();
 
@@ -493,12 +648,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(enroll_res.status(), StatusCode::OK);
-        let enr_bytes = axum::body::to_bytes(enroll_res.into_body(), 1024 * 1024).await.unwrap();
+        let enr_bytes = axum::body::to_bytes(enroll_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let enr_json: serde_json::Value = serde_json::from_slice(&enr_bytes).unwrap();
         let dev_id = enr_json["device_id"].as_str().unwrap().to_string();
         assert_eq!(enr_json["state"], "floating_unassigned");
 
-        let pm = peermap::compile_peer_map_for_device(&state, &dev_id).await.unwrap();
+        let pm = peermap::compile_peer_map_for_device(&state, &dev_id)
+            .await
+            .unwrap();
         assert_eq!(pm.device_state, DeviceState::FloatingUnassigned);
         assert!(pm.peers.is_empty());
 
@@ -513,7 +672,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let pow_bytes = axum::body::to_bytes(pow_res.into_body(), 1024 * 1024).await.unwrap();
+        let pow_bytes = axum::body::to_bytes(pow_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let ch: turnbuckle_crypto::AltchaChallenge = serde_json::from_slice(&pow_bytes).unwrap();
         let mut sol = 0u64;
         for n in 0..=ch.maxnumber {
@@ -546,7 +707,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(auth_dl.status(), StatusCode::OK);
-        let auth_bytes = axum::body::to_bytes(auth_dl.into_body(), 1024 * 1024).await.unwrap();
+        let auth_bytes = axum::body::to_bytes(auth_dl.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let ticket = serde_json::from_slice::<serde_json::Value>(&auth_bytes).unwrap()["ticket"]
             .as_str()
             .unwrap()
@@ -556,7 +719,9 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri(format!("/api/public/download/file/linux/amd64?ticket={ticket}"))
+                    .uri(format!(
+                        "/api/public/download/file/linux/amd64?ticket={ticket}"
+                    ))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -569,6 +734,287 @@ mod tests {
         let bak_bytes = std::fs::read(state.backups_dir.join(&bak.filename)).unwrap();
         let manifest = backup::inspect_backup_bytes(&state, &bak_bytes).unwrap();
         assert!(manifest.files.contains(&"turnbuckle.db".to_string()));
+
+        let origin = "http://127.0.0.1:18080";
+        let missing_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/tenants/{tid}/users"))
+                    .header("cookie", &cookie_hdr)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"email":"csrf@example.com","password":"StrongPassword!99","role_id":"role-user"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_origin.status(), StatusCode::FORBIDDEN);
+
+        let add_ta = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/tenants/{tid}/users"))
+                    .header("cookie", &cookie_hdr)
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"email":"tenant-admin@example.com","display_name":"Tenant Admin","password":"StrongPassword!99","role_id":"role-tenant-admin"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add_ta.status(), StatusCode::OK);
+
+        let ta_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"email":"tenant-admin@example.com","password":"StrongPassword!99"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ta_login.status(), StatusCode::OK);
+        let ta_cookie = ta_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let role_esc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/tenants/{tid}/roles"))
+                    .header("cookie", &ta_cookie)
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"name":"Backup Thief","description":"nope","permissions":["system_backups_manage"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(role_esc.status(), StatusCode::FORBIDDEN);
+
+        let assign_esc = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/tenants/{tid}/users"))
+                    .header("cookie", &ta_cookie)
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"email":"tenant-admin@example.com","role_id":"role-global-admin"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(assign_esc.status(), StatusCode::FORBIDDEN);
+
+        let wg_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/self/wg-configs")
+                    .header("cookie", &cookie_hdr)
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"tenant_id":"{tid}","name":"phone\ninjected","full_tunnel":false}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wg_res.status(), StatusCode::OK);
+        let wg_bytes = axum::body::to_bytes(wg_res.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let wg_json: serde_json::Value = serde_json::from_slice(&wg_bytes).unwrap();
+        let cfg_text = wg_json["config_text"].as_str().unwrap();
+        assert!(!cfg_text.contains("\ninjected"));
+        let cfg_id = wg_json["record"]["id"].as_str().unwrap();
+
+        let add_user = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/tenants/{tid}/users"))
+                    .header("cookie", &ta_cookie)
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"email":"user@example.com","display_name":"User","password":"StrongPassword!99","role_id":"role-user"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(add_user.status(), StatusCode::OK);
+
+        let user_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"email":"user@example.com","password":"StrongPassword!99"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(user_login.status(), StatusCode::OK);
+        let user_cookie = user_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let revoke = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/self/wg-configs/{tid}/{cfg_id}"))
+                    .header("cookie", &user_cookie)
+                    .header("origin", origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke.status(), StatusCode::FORBIDDEN);
+
+        let totp_begin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/totp/begin")
+                    .header("cookie", &cookie_hdr)
+                    .header("origin", origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(totp_begin.status(), StatusCode::OK);
+        let totp_bytes = axum::body::to_bytes(totp_begin.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let totp_json: serde_json::Value = serde_json::from_slice(&totp_bytes).unwrap();
+        let secret = totp_json["secret"].as_str().unwrap();
+        let me = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/me")
+                    .header("cookie", &cookie_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let me_bytes = axum::body::to_bytes(me.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let me_json: serde_json::Value = serde_json::from_slice(&me_bytes).unwrap();
+        assert_eq!(me_json["user"]["totp_enabled"], false);
+        assert!(me_json["sessions"].is_null() || me_json.get("token_hash").is_none());
+        let code = current_totp_code(secret).expect("totp code");
+        let confirm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/totp/confirm")
+                    .header("cookie", &cookie_hdr)
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(r#"{{"code":"{code}"}}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(confirm.status(), StatusCode::OK);
+        let begin_again = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/totp/begin")
+                    .header("cookie", &cookie_hdr)
+                    .header("origin", origin)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(begin_again.status(), StatusCode::OK);
+        let me_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/me")
+                    .header("cookie", &cookie_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let me_after_bytes = axum::body::to_bytes(me_after.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let me_after_json: serde_json::Value = serde_json::from_slice(&me_after_bytes).unwrap();
+        assert_eq!(me_after_json["user"]["totp_enabled"], true);
+
+        let sessions = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/self/sessions")
+                    .header("cookie", &cookie_hdr)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let sess_bytes = axum::body::to_bytes(sessions.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let sess_json: serde_json::Value = serde_json::from_slice(&sess_bytes).unwrap();
+        assert!(sess_json[0].get("token_hash").is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

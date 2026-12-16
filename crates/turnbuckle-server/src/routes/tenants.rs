@@ -28,16 +28,19 @@ pub async fn list_tenants(
     headers: HeaderMap,
     method: Method,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     let all = state.db.list_tenants().await.unwrap_or_default();
     let filtered: Vec<_> = if auth.user.is_global_admin {
         all
     } else {
         let allowed = auth.accessible_tenant_ids();
-        all.into_iter().filter(|t| allowed.contains(&t.id)).collect()
+        all.into_iter()
+            .filter(|t| allowed.contains(&t.id))
+            .collect()
     };
     Json(filtered).into_response()
 }
@@ -57,16 +60,26 @@ pub async fn create_tenant(
     method: Method,
     Json(req): Json<CreateTenantReq>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemTenantsManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     match state
         .db
-        .create_tenant(&req.name, &req.slug, req.overlay_cidr.as_deref(), req.max_devices.unwrap_or(500))
+        .create_tenant(
+            &req.name,
+            &req.slug,
+            req.overlay_cidr.as_deref(),
+            req.max_devices.unwrap_or(500),
+        )
         .await
     {
         Ok(t) => {
@@ -86,7 +99,11 @@ pub async fn create_tenant(
                 .await;
             (StatusCode::CREATED, Json(t)).into_response()
         }
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 
@@ -97,16 +114,25 @@ pub async fn get_tenant_detail(
     method: Method,
     AxumPath(tenant_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantSettingsRead) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     match state.db.get_tenant(&tenant_id).await {
         Ok(Some(t)) => Json(t).into_response(),
-        _ => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "tenant_not_found"}))).into_response(),
+        _ => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "tenant_not_found"})),
+        )
+            .into_response(),
     }
 }
 
@@ -128,15 +154,24 @@ pub async fn update_tenant(
     AxumPath(tenant_id): AxumPath<String>,
     Json(req): Json<UpdateTenantReq>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantSettingsWrite) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let Ok(Some(mut tenant)) = state.db.get_tenant(&tenant_id).await else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "tenant_not_found"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "tenant_not_found"})),
+        )
+            .into_response();
     };
     if let Some(n) = req.name {
         tenant.name = n;
@@ -157,7 +192,11 @@ pub async fn update_tenant(
         tenant.posture_policy = pp;
     }
     if let Err(e) = state.db.update_tenant(&tenant).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response();
     }
     let _ = state
         .db
@@ -184,12 +223,17 @@ pub async fn delete_tenant(
     method: Method,
     AxumPath(tenant_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_system_perm(Permission::SystemTenantsManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let _ = state.db.delete_tenant(&tenant_id).await;
     Json(serde_json::json!({ "ok": true })).into_response()
@@ -206,14 +250,23 @@ pub async fn list_tenant_users(
     method: Method,
     AxumPath(tenant_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantUsersManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
-    let list = state.db.list_tenant_users(&tenant_id).await.unwrap_or_default();
+    let list = state
+        .db
+        .list_tenant_users(&tenant_id)
+        .await
+        .unwrap_or_default();
     let payload: Vec<_> = list
         .into_iter()
         .map(|(u, m)| serde_json::json!({ "user": u, "membership": m }))
@@ -237,12 +290,36 @@ pub async fn add_tenant_user(
     AxumPath(tenant_id): AxumPath<String>,
     Json(req): Json<AddTenantUserReq>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantUsersManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
+    }
+    let roles = state
+        .db
+        .list_roles(Some(&tenant_id))
+        .await
+        .unwrap_or_default();
+    let Some(role) = roles.into_iter().find(|r| r.id == req.role_id) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "unknown_role"})),
+        )
+            .into_response();
+    };
+    if !auth.user.is_global_admin && role.permissions.iter().any(|p| p.is_system()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "cannot_assign_system_role"})),
+        )
+            .into_response();
     }
     let user = match state.db.get_user_by_email(&req.email).await.unwrap_or(None) {
         Some(u) => u,
@@ -250,7 +327,13 @@ pub async fn add_tenant_user(
             let pw_hash = if let Some(pw) = req.password.as_deref().filter(|s| !s.is_empty()) {
                 match hash_password(pw) {
                     Ok(h) => Some(h),
-                    Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({"error": e.to_string()})),
+                        )
+                            .into_response()
+                    }
                 }
             } else {
                 None
@@ -262,12 +345,26 @@ pub async fn add_tenant_user(
                 .await
             {
                 Ok(u) => u,
-                Err(e) => return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({"error": e.to_string()})),
+                    )
+                        .into_response()
+                }
             }
         }
     };
-    if let Err(e) = state.db.assign_user_tenant(&user.id, &tenant_id, &req.role_id, true).await {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+    if let Err(e) = state
+        .db
+        .assign_user_tenant(&user.id, &tenant_id, &req.role_id, true)
+        .await
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response();
     }
     Json(serde_json::json!({ "ok": true, "user": user })).into_response()
 }
@@ -279,14 +376,23 @@ pub async fn list_tenant_roles(
     method: Method,
     AxumPath(tenant_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantRolesManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
-    let roles = state.db.list_roles(Some(&tenant_id)).await.unwrap_or_default();
+    let roles = state
+        .db
+        .list_roles(Some(&tenant_id))
+        .await
+        .unwrap_or_default();
     Json(roles).into_response()
 }
 
@@ -306,20 +412,54 @@ pub async fn upsert_tenant_role(
     AxumPath(tenant_id): AxumPath<String>,
     Json(req): Json<UpsertRoleReq>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantRolesManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
+    }
+    if let Some(id) = req.id.as_deref() {
+        if let Some(existing) = state.db.get_role_by_id(id).await.unwrap_or(None) {
+            let same_tenant = existing.tenant_id.as_deref() == Some(tenant_id.as_str());
+            if existing.is_builtin || !same_tenant {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({"error": "cannot_modify_role"})),
+                )
+                    .into_response();
+            }
+        }
+    }
+    if !auth.user.is_global_admin && req.permissions.iter().any(|p| p.is_system()) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "system_permissions_require_global_admin"})),
+        )
+            .into_response();
     }
     match state
         .db
-        .create_or_update_role(req.id.as_deref(), Some(&tenant_id), &req.name, &req.description, &req.permissions)
+        .create_or_update_role(
+            req.id.as_deref(),
+            Some(&tenant_id),
+            &req.name,
+            &req.description,
+            &req.permissions,
+        )
         .await
     {
         Ok(r) => Json(r).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 
@@ -334,14 +474,23 @@ pub async fn list_tenant_devices(
     method: Method,
     AxumPath(tenant_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantDevicesRead) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
-    let devices = state.db.list_devices_for_tenant(&tenant_id).await.unwrap_or_default();
+    let devices = state
+        .db
+        .list_devices_for_tenant(&tenant_id)
+        .await
+        .unwrap_or_default();
     let online_ids = state.hub.online_device_ids.read().await.clone();
     let out: Vec<_> = devices
         .into_iter()
@@ -373,20 +522,33 @@ pub async fn update_tenant_device(
     AxumPath((tenant_id, device_id)): AxumPath<(String, String)>,
     Json(req): Json<UpdateDeviceReq>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantDevicesManage)
         && !auth.has_tenant_perm(&tenant_id, Permission::TenantDevicesApprove)
     {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let Ok(Some(mut dev)) = state.db.get_device(&device_id).await else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "device_not_found"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "device_not_found"})),
+        )
+            .into_response();
     };
     if dev.tenant_id != tenant_id {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "device_not_in_tenant"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "device_not_in_tenant"})),
+        )
+            .into_response();
     }
     if let Some(st) = req.state {
         dev.state = st;
@@ -431,12 +593,17 @@ pub async fn delete_tenant_device(
     method: Method,
     AxumPath((tenant_id, device_id)): AxumPath<(String, String)>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantDevicesManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let _ = state.db.delete_device(&device_id).await;
     peermap::push_tenant_peer_maps(&state, &tenant_id).await;
@@ -463,12 +630,17 @@ pub async fn create_enrollment_token(
     AxumPath(tenant_id): AxumPath<String>,
     Json(req): Json<CreateEnrollmentTokenReq>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantPrekeyedTokensManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let raw_token = format!("tbk_{}", random_token_urlsafe(24));
     let enc = state
@@ -493,7 +665,11 @@ pub async fn create_enrollment_token(
         created_at: Utc::now(),
     };
     if let Err(e) = state.db.create_enrollment_token(&rec).await {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response();
     }
     let proxy = state.proxy_settings.read().await.clone();
     let base = proxy.public_url.trim_end_matches('/');
@@ -517,14 +693,23 @@ pub async fn list_enrollment_tokens(
     method: Method,
     AxumPath(tenant_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantPrekeyedTokensManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
-    let tokens = state.db.list_enrollment_tokens(&tenant_id).await.unwrap_or_default();
+    let tokens = state
+        .db
+        .list_enrollment_tokens(&tenant_id)
+        .await
+        .unwrap_or_default();
     let proxy = state.proxy_settings.read().await.clone();
     let base = proxy.public_url.trim_end_matches('/');
     let enriched: Vec<_> = tokens
@@ -547,12 +732,17 @@ pub async fn revoke_enrollment_token(
     method: Method,
     AxumPath((tenant_id, token_id)): AxumPath<(String, String)>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantPrekeyedTokensManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let _ = state.db.revoke_enrollment_token(&token_id).await;
     Json(serde_json::json!({ "ok": true })).into_response()
@@ -569,14 +759,26 @@ pub async fn list_acl_rules(
     method: Method,
     AxumPath(tenant_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantAclManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
-    Json(state.db.list_acl_rules(&tenant_id).await.unwrap_or_default()).into_response()
+    Json(
+        state
+            .db
+            .list_acl_rules(&tenant_id)
+            .await
+            .unwrap_or_default(),
+    )
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -600,12 +802,17 @@ pub async fn upsert_acl_rule(
     AxumPath(tenant_id): AxumPath<String>,
     Json(req): Json<UpsertAclReq>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantAclManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let rec = AclRuleRecord {
         id: req.id.unwrap_or_else(|| Uuid::new_v4().to_string()),
@@ -632,12 +839,17 @@ pub async fn delete_acl_rule(
     method: Method,
     AxumPath((tenant_id, rule_id)): AxumPath<(String, String)>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantAclManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let _ = state.db.delete_acl_rule(&rule_id, &tenant_id).await;
     peermap::push_tenant_peer_maps(&state, &tenant_id).await;
@@ -651,16 +863,28 @@ pub async fn list_fqdn_resources(
     method: Method,
     AxumPath(tenant_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantResourcesManage)
         && !auth.accessible_tenant_ids().contains(&tenant_id)
     {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
-    Json(state.db.list_fqdn_resources(&tenant_id).await.unwrap_or_default()).into_response()
+    Json(
+        state
+            .db
+            .list_fqdn_resources(&tenant_id)
+            .await
+            .unwrap_or_default(),
+    )
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -682,12 +906,17 @@ pub async fn upsert_fqdn_resource(
     AxumPath(tenant_id): AxumPath<String>,
     Json(req): Json<UpsertFqdnResourceReq>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantResourcesManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let rec = FqdnResourceRecord {
         id: req.id.unwrap_or_else(|| Uuid::new_v4().to_string()),
@@ -712,12 +941,17 @@ pub async fn delete_fqdn_resource(
     method: Method,
     AxumPath((tenant_id, res_id)): AxumPath<(String, String)>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantResourcesManage) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
     let _ = state.db.delete_fqdn_resource(&res_id, &tenant_id).await;
     peermap::push_tenant_peer_maps(&state, &tenant_id).await;
@@ -731,14 +965,26 @@ pub async fn list_jit_requests(
     method: Method,
     AxumPath(tenant_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantJitApprove) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
-    Json(state.db.list_jit_requests(&tenant_id).await.unwrap_or_default()).into_response()
+    Json(
+        state
+            .db
+            .list_jit_requests(&tenant_id)
+            .await
+            .unwrap_or_default(),
+    )
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -754,19 +1000,34 @@ pub async fn decide_jit_request(
     AxumPath((tenant_id, jit_id)): AxumPath<(String, String)>,
     Json(req): Json<DecideJitReq>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantJitApprove) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
-    let list = state.db.list_jit_requests(&tenant_id).await.unwrap_or_default();
+    let list = state
+        .db
+        .list_jit_requests(&tenant_id)
+        .await
+        .unwrap_or_default();
     let Some(item) = list.into_iter().find(|j| j.id == jit_id) else {
-        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "jit_not_found"}))).into_response();
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "jit_not_found"})),
+        )
+            .into_response();
     };
     let status = if req.approve { "approved" } else { "denied" };
-    let exp = req.approve.then(|| Utc::now() + Duration::seconds(item.duration_secs));
+    let exp = req
+        .approve
+        .then(|| Utc::now() + Duration::seconds(item.duration_secs));
     let _ = state
         .db
         .update_jit_status(&jit_id, status, Some(&auth.user.id), exp)
@@ -799,12 +1060,24 @@ pub async fn list_tenant_audit(
     method: Method,
     AxumPath(tenant_id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
-        Ok(a) => a,
-        Err(e) => return e.into_response(),
-    };
+    let auth =
+        match authenticate_request(&state, &headers, peer_ip_opt(connect), false, &method).await {
+            Ok(a) => a,
+            Err(e) => return e.into_response(),
+        };
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantAuditRead) {
-        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({"error": "forbidden"})),
+        )
+            .into_response();
     }
-    Json(state.db.list_audit_logs(Some(&tenant_id), 250).await.unwrap_or_default()).into_response()
+    Json(
+        state
+            .db
+            .list_audit_logs(Some(&tenant_id), 250)
+            .await
+            .unwrap_or_default(),
+    )
+    .into_response()
 }
