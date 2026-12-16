@@ -17,7 +17,36 @@ use uuid::Uuid;
 
 use crate::state::AppState;
 
-pub fn evaluate_posture(policy: &PosturePolicy, report_opt: Option<&serde_json::Value>) -> (bool, Vec<String>) {
+fn version_lt(actual: &str, min_req: &str) -> bool {
+    let parse = |s: &str| -> Vec<u64> {
+        s.trim()
+            .trim_start_matches('v')
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect()
+    };
+    let a = parse(actual);
+    let b = parse(min_req);
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let av = *a.get(i).unwrap_or(&0);
+        let bv = *b.get(i).unwrap_or(&0);
+        if av < bv {
+            return true;
+        }
+        if av > bv {
+            return false;
+        }
+    }
+    false
+}
+
+pub fn evaluate_posture(
+    policy: &PosturePolicy,
+    report_opt: Option<&serde_json::Value>,
+    agent_version: &str,
+) -> (bool, Vec<String>) {
     if !policy.enabled {
         return (true, vec![]);
     }
@@ -33,6 +62,24 @@ pub fn evaluate_posture(policy: &PosturePolicy, report_opt: Option<&serde_json::
             if report.windows_build.unwrap_or(0) < min_win {
                 failures.push(format!("Windows build < {min_win}"));
             }
+        }
+    }
+    if let Some(min_mac) = policy.min_macos_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if report.os.eq_ignore_ascii_case("macos") && version_lt(&report.os_version, min_mac) {
+            failures.push(format!("macOS version < {min_mac}"));
+        }
+    }
+    if let Some(min_kern) = policy.min_linux_kernel.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if report.os.eq_ignore_ascii_case("linux") {
+            let actual_k = report.kernel_version.as_deref().unwrap_or("");
+            if actual_k.is_empty() || version_lt(actual_k, min_kern) {
+                failures.push(format!("Linux kernel < {min_kern}"));
+            }
+        }
+    }
+    if let Some(min_agent) = policy.min_agent_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if version_lt(agent_version, min_agent) {
+            failures.push(format!("Agent version < {min_agent}"));
         }
     }
     if policy.require_disk_encryption && report.disk_encrypted != Some(true) {
@@ -196,7 +243,7 @@ pub async fn compile_peer_map_for_device(state: &AppState, device_id: &str) -> R
 
         // Evaluate Device Posture if module enabled
         if effective_state == DeviceState::Active && tenant.modules.device_posture_checks {
-            let (ok, failures) = evaluate_posture(&tenant.posture_policy, device.posture_json.as_ref());
+            let (ok, failures) = evaluate_posture(&tenant.posture_policy, device.posture_json.as_ref(), &device.agent_version);
             if !ok && tenant.posture_policy.quarantine_on_failure {
                 effective_state = DeviceState::PausedPosture;
                 status_reason = Some(format!("Device posture failed: {}", failures.join(", ")));
@@ -383,6 +430,46 @@ pub async fn compile_peer_map_for_device(state: &AppState, device_id: &str) -> R
                     continue;
                 }
             }
+            let mut static_ports = vec!["*".to_string()];
+            if tenant.modules.zero_trust_acls {
+                let synthetic_peer = DeviceRecord {
+                    id: st.id.clone(),
+                    tenant_id: tenant.id.clone(),
+                    owner_user_id: Some(st.user_id.clone()),
+                    name: st.name.clone(),
+                    os: "static".to_string(),
+                    arch: "wg".to_string(),
+                    agent_version: "0.0.0".to_string(),
+                    wg_public_key: st.wg_public_key.clone(),
+                    overlay_ip: st.overlay_ip.clone(),
+                    state: DeviceState::Active,
+                    device_secret_hash: String::new(),
+                    is_escape_endpoint: false,
+                    escape_priority: 100,
+                    advertised_routes: vec![],
+                    is_exit_node: false,
+                    exit_priority: 100,
+                    selected_exit_node_id: None,
+                    tags: vec!["static-wg".to_string()],
+                    last_seen_at: None,
+                    last_activity_at: None,
+                    last_endpoint: None,
+                    posture_json: None,
+                    posture_ok: true,
+                    last_rx_bytes: 0,
+                    last_tx_bytes: 0,
+                    last_handshake_age_secs: None,
+                    transport_mode: None,
+                    last_rtt_ms: None,
+                    key_rotated_at: None,
+                    created_at: st.created_at,
+                };
+                let (ok, ports) = acl_allows_pair(&acls, &device, &synthetic_peer);
+                if !ok {
+                    continue;
+                }
+                static_ports = ports;
+            }
             compiled_peers.push(CompiledPeer {
                 device_id: Uuid::parse_str(&st.id).unwrap_or_default(),
                 tenant_id: Uuid::parse_str(&tenant.id).unwrap_or_default(),
@@ -396,7 +483,7 @@ pub async fn compile_peer_map_for_device(state: &AppState, device_id: &str) -> R
                 is_exit_node: false,
                 is_bridged: false,
                 persistent_keepalive: 25,
-                allowed_ports: vec!["*".to_string()],
+                allowed_ports: static_ports,
             });
         }
     }

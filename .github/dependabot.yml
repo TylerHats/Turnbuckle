@@ -9,6 +9,12 @@ updates:
         update-types:
           - "minor"
           - "patch"
+    ignore:
+      # Ecosystem crypto crates (argon2 0.5, x25519-dalek 2.0, hmac 0.12) pin rand 0.8 & digest 0.10
+      - dependency-name: "rand"
+        versions: [">= 0.9.0"]
+      - dependency-name: "sha2"
+        versions: [">= 0.11.0"]
   - package-ecosystem: "npm"
     directory: "/web"
     schedule:

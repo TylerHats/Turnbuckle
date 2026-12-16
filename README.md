@@ -54,12 +54,13 @@ flowchart TD
 | Area | Highlights |
 | :--- | :--- |
 | **Native Multi-Tenant WireGuard** | 100% native control plane with isolated per-tenant CIDRs (`100.64.0.0/10`), **Tray Tenant Switcher** for MSPs/multi-tenant users, and **System Admin Cross-Tenant Bridges** (temporary TTL or permanent, device or tenant scope, port-filtered & audited). |
-| **Hardened Auth & Flexible Sessions** | Local Argon2id + RFC 6238 TOTP + WebAuthn **Passkeys & Hardware Keys** + **Authentik-ready OIDC (`S256` PKCE)** + SMTP password resets. Per-tenant session re-auth supports **Always-On (Tailscale mode)**, **Fixed Lifetime**, or **Rolling Inactivity Window** (active workday stays signed in; overnight/weekend expires with 15-min advance warning). |
-| **Public & Pre-Keyed Downloads** | Public `/download` portal serves generic zero-tenant branded installers guarded by sliding-window rate limits, concurrent stream caps, IP allow/blocklist, self-hosted **ALTCHA SHA-256 Proof-of-Work**, optional Cloudflare Turnstile, and Download Access PIN. Admins can also issue **Pre-Keyed Single/Multi-Use Installers** bound to a user OR a **Floating Empty User Slot** (connects & syncs branding/ports/updates with zero tunnel access until login). |
+| **Hardened Auth & Flexible Sessions** | Local Argon2id + RFC 6238 TOTP + WebAuthn **Passkeys & Hardware Keys** + **Authentik-ready OIDC (`S256` PKCE)** + **Admin Step-Up MFA modal** + SMTP password resets. Per-tenant session re-auth supports **Always-On (Tailscale mode)**, **Fixed Lifetime**, or **Rolling Inactivity Window** plus scheduled WireGuard key rotation & floating slot TTL cleanup. |
+| **Zero-Trust, Telemetry & Adoption** | Tokenless enrollment **disabled by default** (`allow_tokenless_enrollment=false`); enroll via admin pre-keyed tokens, floating slots, or user **Self-Service Adoption Tokens**. Live WireGuard telemetry (`wg show dump`: Rx/Tx bytes, handshake age, transport mode, RTT), static peer ACL enforcement, and full **Visual + YAML/JSON** policy editors (ACLs, Posture, DNS, Roles, SIEM). |
+| **Public & Pre-Keyed Downloads** | Public `/download` portal serves generic zero-tenant branded installers guarded by sliding-window rate limits, concurrent stream caps, IP allow/blocklist, self-hosted **ALTCHA SHA-256 Proof-of-Work**, optional Cloudflare Turnstile, and Download Access PIN. |
 | **Built-in STUN / STUNS / TURN / TURNS & WSS Relay** | Integrated UDP/TCP/TLS STUN/TURN servers with customizable ports synced automatically to agents over HTTPS, plus DERP-style `/ws/relay` over port `443` behind any reverse proxy — or toggle off server-wide to point at external Coturn. |
-| **Enterprise Zero-Trust & Networking Modules** | Toggleable per tenant: **Zero-Trust Micro-Segmentation ACLs** vs. flat Standard VPN, **Twingate-style FQDN/App Resources**, **HA Escape Endpoint Failover**, **Exit Nodes**, **Device Posture Checks**, **Smart/Conditional DNS** (local subnet/adapter auto-bypass, **Trusted-Network Auto-Pause**, Kill Switch), **Internal Mesh DNS**, **JIT Temporary Access**, **Standard WireGuard `.conf`/QR Export**, and **Hash-Chained Audit + SIEM**. |
-| **White-Label Branding & Cross-OS Tray** | Customize app name, palette, logo/favicon, and OS-following Light/Dark theme with Admin override — mirrored live over WSS to native **Windows**, **Linux (GNOME/KDE SNI)**, and **macOS** trays; headless Linux/Windows servers auto-detect and run cleanly in CLI/daemon mode. |
-| **Operations, Signing & Updates** | Step-by-step **OOBE wizard** with live reverse proxy & relay self-tests, **Windows EV Code Signing API** integration with PKCS#7 verification, **AES-256-GCM scheduled backups** & archive inspector/restore, and **Stable (GitHub Releases) vs. Alpha (`main` commit)** updater with `.prev` rollback slots. |
+| **Enterprise Zero-Trust & Networking Modules** | Toggleable per tenant: **Zero-Trust Micro-Segmentation ACLs** vs. flat Standard VPN, **Twingate-style FQDN/App Resources**, **HA Escape Endpoint Failover**, **Exit Nodes**, **Device Posture Checks** (Windows build, macOS/Linux kernel/agent min versions, disk encryption, firewall, MDM), **Smart/Conditional DNS**, **JIT Temporary Access**, **Standard WireGuard Export**, and **Hash-Chained Audit + SIEM**. |
+| **White-Label Branding, Dynamic Tray & Packaging** | Customize app name, palette, theme mode, and personalized per-user **Tray Menu Layout (`tray_design`)** — mirrored live over WSS to native **Windows (`.exe`/MSI/Inno)**, **Linux (`.deb`/`.rpm`/GNOME/KDE SNI)**, and **macOS (Universal `.pkg` + Apple Sign/Notarize)** trays with native OS notifications. |
+| **HA Cluster, Backups & Self-Updater** | First-boot **OOBE Setup Token (`X-Oobe-Token`)** wizard with proxy & relay self-tests, **Multi-Node HA Control-Plane Bus** (PostgreSQL `LISTEN/NOTIFY` & Redis Pub/Sub), **Real PostgreSQL `pg_dump`/`pg_restore`** + **AES-256-GCM encrypted backups** with **S3/SFTP off-box sync & archive verification**, **Windows EV Code Signing API**, and **Stable vs. Alpha** updater. |
 
 ---
 
@@ -133,12 +134,15 @@ Turnbuckle ships a white-label web control plane paired with native Windows, Lin
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `TURNBUCKLE_BIND` | `0.0.0.0` (`127.0.0.1` in `install.sh`, `0.0.0.0` in the container) | Bind address for HTTP/WS server. Keep the first-run setup port behind localhost or a private network until OOBE is complete. |
+| `TURNBUCKLE_BIND` | `127.0.0.1` (`0.0.0.0` in Docker container) | Bind address for HTTP/WS server. Bare metal defaults to loopback `127.0.0.1` behind a reverse proxy. |
 | `TURNBUCKLE_PORT` | `8080` | Control plane HTTP + `/ws/agent` + `/ws/relay` port. |
 | `DATABASE_URL` | `sqlite://<DATA_DIR>/turnbuckle.db` | Database connection URL (`sqlite://...` WAL mode or `postgres://...`). |
-| `TURNBUCKLE_DATA_DIR` | `./data` (`/app/data` in Docker) | Persistent database, `.vault-key.json`, encrypted backups, and agent slots. |
+| `TURNBUCKLE_DATA_DIR` | `./data` (`/app/data` in Docker) | Persistent database, `.vault-key.json`, `.oobe-bootstrap-token`, encrypted backups, and agent slots. |
 | `TURNBUCKLE_BRANDING_DIR` | `./branding` | Brand logo, favicons, and generated Light/Dark tray icons. |
-| `TURNBUCKLE_MASTER_KEY` / `TURNBUCKLE_MASTER_KEY_FILE` | Auto-generated `0600` `.vault-key.json` | 32-byte master key for HKDF subkeys, AES-256-GCM secret vault, and backup encryption. |
+| `TURNBUCKLE_MASTER_KEY` / `TURNBUCKLE_MASTER_KEY_FILE` | Auto-generated `0600` `.vault-key.json` | 32-byte hex/base64 master key or passphrase (derived via **Argon2id** `64 MiB` KDF) for HKDF subkeys, AES-256-GCM secret vault, and backup encryption. |
+| `TURNBUCKLE_OOBE_TOKEN` | Auto-generated on first boot | Optional explicit first-boot setup token (`X-Oobe-Token`) required to run `/api/oobe/*` before initial setup completes (auto-generated into `<DATA_DIR>/.oobe-bootstrap-token` and printed to server logs when unset). |
+| `TURNBUCKLE_HA_MODE` | `standalone` | Multi-node HA control-plane bus: `standalone`, `postgres` (`LISTEN/NOTIFY`), or `redis` (`TURNBUCKLE_REDIS_URL`). |
+| `TURNBUCKLE_REDIS_URL` | *(optional)* | Redis connection URI when `TURNBUCKLE_HA_MODE=redis`. |
 | `TURNBUCKLE_METRICS_TOKEN` | *(optional)* | Bearer token allowing remote Prometheus scrapes of `/metrics` (loopback `127.0.0.1`/`::1` allowed by default). |
 
 ---

@@ -9,17 +9,19 @@
     "build": "tsc --noEmit && vite build"
   },
   "dependencies": {
-    "lucide-react": "^0.469.0",
+    "js-yaml": "^4.1.0",
+    "lucide-react": "^1.91.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.0.0",
+    "@tailwindcss/vite": "^4.2.0",
+    "@types/js-yaml": "^4.0.9",
     "@types/react": "^19.0.1",
     "@types/react-dom": "^19.0.2",
-    "@vitejs/plugin-react": "^4.3.4",
-    "tailwindcss": "^4.0.0",
-    "typescript": "^5.7.2",
-    "vite": "^6.0.6"
+    "@vitejs/plugin-react": "^6.3.1",
+    "tailwindcss": "^4.2.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2"
   }
 }

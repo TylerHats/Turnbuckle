@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Laptop, QrCode, Fingerprint, Shield, KeyRound, Trash2, Clock } from 'lucide-react';
+import { Laptop, QrCode, Fingerprint, Shield, KeyRound, Trash2, Clock, Copy, Check, Link2 } from 'lucide-react';
 import { apiFetch, runPasskeyRegister } from '../api';
 import type { DeviceRecord, TenantMembership, UserRecord } from '../types';
+import { ModalDialog } from '../components/ModalDialog';
 
 interface Props {
   user: UserRecord;
@@ -36,9 +37,20 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
   const [passkeyLabel, setPasskeyLabel] = useState('');
   const [totpSetup, setTotpSetup] = useState<{ secret: string; qr_svg: string; recovery_codes: string[] } | null>(null);
   const [totpCode, setTotpCode] = useState('');
+  const [disableTotpOpen, setDisableTotpOpen] = useState(false);
+  const [disableTotpCode, setDisableTotpCode] = useState('');
+  const [adoptionToken, setAdoptionToken] = useState<{ adoption_token: string; tenant_id: string; expires_at: string } | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [sessions, setSessions] = useState<any[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+
+  const copyText = (key: string, text: string) => {
+    navigator.clipboard?.writeText(text).then(() => {
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey(null), 1800);
+    }).catch(() => {});
+  };
 
   async function loadAll() {
     const [devs, sess] = await Promise.all([
@@ -129,12 +141,36 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
     onRefreshMe();
   }
 
-  async function disableTotp() {
-    const code = prompt('Enter current 6-digit TOTP code to disable 2FA:') || '';
-    if (!code) return;
-    await apiFetch('/auth/totp/disable', { method: 'POST', body: JSON.stringify({ code }) });
-    setMsg('TOTP 2FA disabled.');
-    onRefreshMe();
+  async function confirmDisableTotp(e: React.FormEvent) {
+    e.preventDefault();
+    if (!disableTotpCode.trim()) return;
+    setErr(null);
+    try {
+      await apiFetch('/auth/totp/disable', { method: 'POST', body: JSON.stringify({ code: disableTotpCode.trim() }) });
+      setDisableTotpOpen(false);
+      setDisableTotpCode('');
+      setMsg('TOTP 2FA disabled.');
+      onRefreshMe();
+    } catch (e: any) {
+      setErr(e.message);
+    }
+  }
+
+  async function generateAdoptionToken() {
+    setErr(null);
+    try {
+      const res = await apiFetch<{ adoption_token: string; tenant_id: string; expires_at: string }>(
+        '/self/adoption-token',
+        {
+          method: 'POST',
+          body: JSON.stringify({ tenant_id: selectedTenant || undefined })
+        }
+      );
+      setAdoptionToken(res);
+      setMsg('Endpoint adoption token generated.');
+    } catch (e: any) {
+      setErr(e.message);
+    }
   }
 
   return (
@@ -159,6 +195,9 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
                     </div>
                     <div className="text-xs opacity-70 mt-1 font-mono">
                       {device.overlay_ip} · {device.os}/{device.arch} · v{device.agent_version}
+                      {device.transport_mode ? ` · ${device.transport_mode.toUpperCase()}` : ''}
+                      {typeof device.last_handshake_age_secs === 'number' ? ` · ${device.last_handshake_age_secs}s ago` : ''}
+                      {(device.last_rx_bytes || device.last_tx_bytes) ? ` · ↓${Math.round((device.last_rx_bytes || 0) / 1024)}KB ↑${Math.round((device.last_tx_bytes || 0) / 1024)}KB` : ''}
                     </div>
                   </div>
                 </div>
@@ -186,7 +225,17 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
           </form>
           {wgOutput && (
             <div className="p-4 rounded-xl border border-slate-500/20 space-y-3">
-              <div className="bg-white p-3 rounded-lg inline-block" dangerouslySetInnerHTML={{ __html: wgOutput.qr_svg }} />
+              <div className="flex items-start justify-between gap-2">
+                <div className="bg-white p-3 rounded-lg inline-block" dangerouslySetInnerHTML={{ __html: wgOutput.qr_svg }} />
+                <button
+                  type="button"
+                  onClick={() => copyText('wg', wgOutput.config_text)}
+                  className="px-2.5 py-1.5 rounded-lg border border-slate-500/30 text-xs flex items-center gap-1.5 hover:bg-slate-500/10"
+                >
+                  {copiedKey === 'wg' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedKey === 'wg' ? 'Copied' : 'Copy Config'}
+                </button>
+              </div>
               <pre className="text-xs font-mono p-3 rounded-lg bg-slate-900/80 text-slate-100 overflow-x-auto">{wgOutput.config_text}</pre>
             </div>
           )}
@@ -232,7 +281,7 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
             {user.totp_enabled ? (
               <div className="flex items-center justify-between">
                 <span className="text-sm text-emerald-400 flex items-center gap-1.5"><KeyRound className="w-4 h-4" /> TOTP Authenticator Enabled</span>
-                <button onClick={disableTotp} className="text-xs text-red-400 hover:underline">Disable TOTP</button>
+                <button type="button" onClick={() => setDisableTotpOpen(true)} className="text-xs text-red-400 hover:underline">Disable TOTP</button>
               </div>
             ) : (
               <div className="space-y-3">
@@ -241,7 +290,17 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
                   <div className="p-4 rounded-xl border border-slate-500/20 space-y-3">
                     <div className="bg-white p-2 rounded inline-block" dangerouslySetInnerHTML={{ __html: totpSetup.qr_svg }} />
                     <div className="text-xs font-mono">Secret: {totpSetup.secret}</div>
-                    <div className="text-xs">Recovery Codes: <span className="font-mono">{totpSetup.recovery_codes.join(', ')}</span></div>
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span>Recovery Codes: <span className="font-mono">{totpSetup.recovery_codes.join(', ')}</span></span>
+                      <button
+                        type="button"
+                        onClick={() => copyText('recovery', totpSetup.recovery_codes.join('\n'))}
+                        className="px-2 py-1 rounded border border-slate-500/30 text-[11px] flex items-center gap-1 shrink-0"
+                      >
+                        {copiedKey === 'recovery' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                        {copiedKey === 'recovery' ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
                     <div className="flex gap-2">
                       <input className="tb-input" value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="Enter 6-digit code" />
                       <button onClick={confirmTotp} className="px-4 py-2 rounded-lg tb-btn-primary text-sm">Verify</button>
@@ -285,6 +344,69 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
           </div>
         </div>
       </div>
+
+      <div className="tb-glass rounded-2xl p-6 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-lg font-semibold flex items-center gap-2"><Link2 className="w-5 h-5 text-sky-400" /> Endpoint Adoption Token</h2>
+            <p className="text-xs opacity-70 mt-0.5">Generate a short-lived signed token to enroll a new workstation or headless node directly into your workspace.</p>
+          </div>
+          <div className="flex items-center gap-2">
+            {memberships.length > 0 && (
+              <select className="tb-input max-w-[180px]" value={selectedTenant} onChange={(e) => setSelectedTenant(e.target.value)}>
+                {memberships.map((m) => <option key={m.tenant_id} value={m.tenant_id}>{m.tenant_name}</option>)}
+              </select>
+            )}
+            <button type="button" onClick={generateAdoptionToken} className="px-4 py-2 rounded-lg tb-btn-primary text-xs font-medium whitespace-nowrap">
+              Generate Adoption Token
+            </button>
+          </div>
+        </div>
+        {adoptionToken && (
+          <div className="p-4 rounded-xl border border-slate-500/20 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-mono break-all text-emerald-400">{adoptionToken.adoption_token}</span>
+              <button
+                type="button"
+                onClick={() => copyText('adopt', adoptionToken.adoption_token)}
+                className="px-2.5 py-1 rounded border border-slate-500/30 flex items-center gap-1"
+              >
+                {copiedKey === 'adopt' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedKey === 'adopt' ? 'Copied' : 'Copy Token'}
+              </button>
+            </div>
+            <div className="opacity-70">Expires at: {new Date(adoptionToken.expires_at).toLocaleString()}</div>
+            <pre className="p-2.5 rounded-lg bg-slate-900/80 text-slate-100 font-mono overflow-x-auto">turnbuckle-agent enroll --adoption-token {adoptionToken.adoption_token}</pre>
+          </div>
+        )}
+      </div>
+
+      <ModalDialog
+        open={disableTotpOpen}
+        title="Disable Two-Factor Authentication"
+        description="Enter a current 6-digit code from your authenticator app to confirm."
+        onClose={() => { setDisableTotpOpen(false); setDisableTotpCode(''); }}
+      >
+        <form onSubmit={confirmDisableTotp} className="space-y-3">
+          <input
+            autoFocus
+            className="tb-input font-mono tracking-widest text-center"
+            value={disableTotpCode}
+            onChange={(e) => setDisableTotpCode(e.target.value)}
+            placeholder="000000"
+            maxLength={10}
+            required
+          />
+          <div className="flex justify-end gap-2">
+            <button type="button" onClick={() => setDisableTotpOpen(false)} className="px-3 py-1.5 rounded-lg border border-slate-500/30 text-xs">
+              Cancel
+            </button>
+            <button type="submit" className="px-4 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-xs font-medium">
+              Disable TOTP
+            </button>
+          </div>
+        </form>
+      </ModalDialog>
     </div>
   );
 };

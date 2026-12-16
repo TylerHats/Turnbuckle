@@ -53,17 +53,23 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
   const [smtpTestRecipient, setSmtpTestRecipient] = useState('');
   const [smtpStatus, setSmtpStatus] = useState<string | null>(null);
 
+  const [bootstrapTokenRequired, setBootstrapTokenRequired] = useState(false);
+  const [bootstrapToken, setBootstrapToken] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    apiFetch<{ via_trusted_proxy: boolean; relay: RelayNetworkConfig }>('/oobe/status')
+    apiFetch<{ bootstrap_token_required?: boolean; via_trusted_proxy: boolean; relay: RelayNetworkConfig }>('/oobe/status')
       .then((res) => {
+        setBootstrapTokenRequired(!!res.bootstrap_token_required);
         if (res.via_trusted_proxy) setBehindProxy(true);
         if (res.relay) setRelay(res.relay);
       })
       .catch(() => {});
   }, []);
+
+  const oobeHeaders = (): Record<string, string> =>
+    bootstrapToken.trim() ? { 'X-Oobe-Token': bootstrapToken.trim() } : {};
 
   async function runProxySelfTest() {
     setBusy(true);
@@ -71,10 +77,12 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
     try {
       const res = await apiFetch<typeof proxyTest>('/oobe/test-proxy', {
         method: 'POST',
+        headers: oobeHeaders(),
         body: JSON.stringify({
           public_url: publicUrl,
           behind_reverse_proxy: behindProxy,
-          trusted_proxies: trustedProxies.split(',').map((s) => s.trim()).filter(Boolean)
+          trusted_proxies: trustedProxies.split(',').map((s) => s.trim()).filter(Boolean),
+          bootstrap_token: bootstrapToken.trim() || undefined
         })
       });
       setProxyTest(res);
@@ -96,7 +104,8 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
       };
       const res = await apiFetch<typeof relayTest>('/oobe/test-relay', {
         method: 'POST',
-        body: JSON.stringify(payload)
+        headers: oobeHeaders(),
+        body: JSON.stringify({ ...payload, bootstrap_token: bootstrapToken.trim() || undefined })
       });
       setRelayTest(res);
     } catch (e: any) {
@@ -112,6 +121,7 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
     try {
       await apiFetch('/oobe/test-smtp', {
         method: 'POST',
+        headers: oobeHeaders(),
         body: JSON.stringify({
           smtp: {
             enabled: smtpEnabled,
@@ -123,7 +133,8 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
             from_name: appName,
             tls_mode: 'starttls'
           },
-          test_recipient: smtpTestRecipient
+          test_recipient: smtpTestRecipient,
+          bootstrap_token: bootstrapToken.trim() || undefined
         })
       });
       setSmtpStatus('Test email delivered successfully!');
@@ -140,7 +151,9 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
     try {
       await apiFetch('/oobe/complete', {
         method: 'POST',
+        headers: oobeHeaders(),
         body: JSON.stringify({
+          bootstrap_token: bootstrapToken.trim() || undefined,
           app_name: appName,
           primary_color: primaryColor,
           accent_color: accentColor,
@@ -210,6 +223,21 @@ export const OobeWizard: React.FC<Props> = ({ branding, onComplete }) => {
         {error && (
           <div className="mb-4 p-3 rounded-lg bg-red-500/15 border border-red-500/40 text-red-400 text-sm">
             {error}
+          </div>
+        )}
+
+        {bootstrapTokenRequired && (
+          <div className="mb-5 p-3.5 rounded-xl border border-amber-500/40 bg-amber-500/10 space-y-2">
+            <label className="block text-xs font-semibold text-amber-300">
+              First-Boot Setup Token Required (from server startup log or <code className="font-mono">data/.oobe-bootstrap-token</code>)
+            </label>
+            <input
+              type="password"
+              className="tb-input font-mono text-xs"
+              placeholder="Paste setup token (X-Oobe-Token)"
+              value={bootstrapToken}
+              onChange={(e) => setBootstrapToken(e.target.value)}
+            />
           </div>
         )}
 

@@ -26,6 +26,8 @@ const SQLITE_MIGRATION_0001: &str = include_str!("../migrations/sqlite/0001_init
 const POSTGRES_MIGRATION_0001: &str = include_str!("../migrations/postgres/0001_initial.sql");
 const SQLITE_MIGRATION_0002: &str = include_str!("../migrations/sqlite/0002_enterprise_hardening.sql");
 const POSTGRES_MIGRATION_0002: &str = include_str!("../migrations/postgres/0002_enterprise_hardening.sql");
+const SQLITE_MIGRATION_0003: &str = include_str!("../migrations/sqlite/0003_telemetry_and_tray.sql");
+const POSTGRES_MIGRATION_0003: &str = include_str!("../migrations/postgres/0003_telemetry_and_tray.sql");
 
 #[derive(Clone)]
 pub enum DbPool {
@@ -36,6 +38,7 @@ pub enum DbPool {
 #[derive(Clone)]
 pub struct Database {
     pub pool: DbPool,
+    pub database_url: String,
 }
 
 fn parse_dt(raw: &str) -> DateTime<Utc> {
@@ -70,8 +73,8 @@ pub fn state_str(s: DeviceState) -> &'static str {
     }
 }
 
-/// Helper macro to execute a query uniformly across SqlitePool and PgPool using `?` -> `$N` rewriting.
-fn pg_sql(sqlite_sql: &str) -> String {
+/// Rewrites static SQLite `?` placeholders into PostgreSQL `$N` placeholders.
+fn pg_sql(sqlite_sql: &str) -> sqlx::AssertSqlSafe<String> {
     let mut out = String::with_capacity(sqlite_sql.len() + 16);
     let mut idx = 1usize;
     let mut in_single = false;
@@ -87,7 +90,7 @@ fn pg_sql(sqlite_sql: &str) -> String {
             out.push(ch);
         }
     }
-    out
+    sqlx::AssertSqlSafe(out)
 }
 
 impl Database {
@@ -126,7 +129,10 @@ impl Database {
             DbPool::Sqlite(sqlite)
         };
 
-        let db = Self { pool };
+        let db = Self {
+            pool,
+            database_url: resolved,
+        };
         db.migrate().await?;
         db.seed_builtin_roles().await?;
         Ok(db)
@@ -142,13 +148,13 @@ impl Database {
                 for stmt in SQLITE_MIGRATION_0001.split(';') {
                     let trimmed = stmt.trim();
                     if !trimmed.is_empty() {
-                        sqlx::query(trimmed).execute(pool).await?;
+                        sqlx::query(sqlx::AssertSqlSafe(trimmed.to_string())).execute(pool).await?;
                     }
                 }
-                for stmt in SQLITE_MIGRATION_0002.split(';') {
+                for stmt in SQLITE_MIGRATION_0002.split(';').chain(SQLITE_MIGRATION_0003.split(';')) {
                     let trimmed = stmt.trim();
                     if !trimmed.is_empty() {
-                        if let Err(e) = sqlx::query(trimmed).execute(pool).await {
+                        if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(trimmed.to_string())).execute(pool).await {
                             // SQLite has no ALTER TABLE ADD COLUMN IF NOT EXISTS
                             let msg = e.to_string().to_lowercase();
                             if !msg.contains("duplicate column") {
@@ -159,16 +165,14 @@ impl Database {
                 }
             }
             DbPool::Postgres(pool) => {
-                for stmt in POSTGRES_MIGRATION_0001.split(';') {
+                for stmt in POSTGRES_MIGRATION_0001
+                    .split(';')
+                    .chain(POSTGRES_MIGRATION_0002.split(';'))
+                    .chain(POSTGRES_MIGRATION_0003.split(';'))
+                {
                     let trimmed = stmt.trim();
                     if !trimmed.is_empty() {
-                        sqlx::query(trimmed).execute(pool).await?;
-                    }
-                }
-                for stmt in POSTGRES_MIGRATION_0002.split(';') {
-                    let trimmed = stmt.trim();
-                    if !trimmed.is_empty() {
-                        sqlx::query(trimmed).execute(pool).await?;
+                        sqlx::query(sqlx::AssertSqlSafe(trimmed.to_string())).execute(pool).await?;
                     }
                 }
             }
@@ -239,7 +243,7 @@ impl Database {
                 }
                 let escaped = dest_path.to_string_lossy().replace('\'', "''");
                 let sql = format!("VACUUM INTO '{escaped}'");
-                sqlx::query(&sql).execute(pool).await?;
+                sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await?;
                 Ok(())
             }
             DbPool::Postgres(_) => {
@@ -260,7 +264,7 @@ impl Database {
                 Ok(row.map(|r| (r.get::<String, _>(0), r.get::<i32, _>(1) != 0)))
             }
             DbPool::Postgres(p) => {
-                let row = sqlx::query(&pg_sql(sql)).bind(key).fetch_optional(p).await?;
+                let row = sqlx::query(pg_sql(sql)).bind(key).fetch_optional(p).await?;
                 Ok(row.map(|r| (r.get::<String, _>(0), r.get::<i32, _>(1) != 0)))
             }
         }
@@ -375,7 +379,7 @@ impl Database {
                 row.map(|r| Self::map_tenant_sqlite(&r)).transpose()
             }
             DbPool::Postgres(p) => {
-                let row = sqlx::query(&pg_sql(sql))
+                let row = sqlx::query(pg_sql(sql))
                     .bind(id_or_slug)
                     .bind(id_or_slug)
                     .fetch_optional(p)
@@ -455,7 +459,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&rec.id)
                     .bind(&rec.name)
                     .bind(&rec.slug)
@@ -496,7 +500,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&t.name)
                     .bind(&t.overlay_cidr)
                     .bind(&modules_json)
@@ -520,7 +524,7 @@ impl Database {
                 sqlx::query(sql).bind(tenant_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(tenant_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(tenant_id).execute(p).await?;
             }
         }
         Ok(())
@@ -606,7 +610,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&rec.id)
                     .bind(&rec.email)
                     .bind(&rec.display_name)
@@ -631,7 +635,7 @@ impl Database {
                 Ok(row.map(|r| Self::map_user_sqlite(&r)))
             }
             DbPool::Postgres(p) => {
-                let row = sqlx::query(&pg_sql(sql)).bind(&norm).fetch_optional(p).await?;
+                let row = sqlx::query(pg_sql(sql)).bind(&norm).fetch_optional(p).await?;
                 Ok(row.map(|r| Self::map_user_pg(&r)))
             }
         }
@@ -645,7 +649,7 @@ impl Database {
                 Ok(row.map(|r| Self::map_user_sqlite(&r)))
             }
             DbPool::Postgres(p) => {
-                let row = sqlx::query(&pg_sql(sql)).bind(id).fetch_optional(p).await?;
+                let row = sqlx::query(pg_sql(sql)).bind(id).fetch_optional(p).await?;
                 Ok(row.map(|r| Self::map_user_pg(&r)))
             }
         }
@@ -699,7 +703,7 @@ impl Database {
                     .collect()
             }
             DbPool::Postgres(p) => {
-                let rows = sqlx::query(&pg_sql(sql)).bind(tenant_id).fetch_all(p).await?;
+                let rows = sqlx::query(pg_sql(sql)).bind(tenant_id).fetch_all(p).await?;
                 rows.into_iter()
                     .map(|r| {
                         let user = Self::map_user_pg(&r);
@@ -769,7 +773,7 @@ impl Database {
                 sqlx::query(sql).bind(user_id).bind(tenant_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(user_id).bind(tenant_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(user_id).bind(tenant_id).execute(p).await?;
             }
         }
         Ok(())
@@ -783,7 +787,7 @@ impl Database {
                 sqlx::query(sql).bind(ga).bind(user_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(ga).bind(user_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(ga).bind(user_id).execute(p).await?;
             }
         }
         Ok(())
@@ -814,7 +818,7 @@ impl Database {
                     .collect()
             }
             DbPool::Postgres(p) => {
-                let rows = sqlx::query(&pg_sql(sql)).bind(user_id).fetch_all(p).await?;
+                let rows = sqlx::query(pg_sql(sql)).bind(user_id).fetch_all(p).await?;
                 rows.into_iter()
                     .map(|r| {
                         Ok(UserTenantMembership {
@@ -840,7 +844,7 @@ impl Database {
                 sqlx::query(sql).bind(new_hash).bind(user_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(new_hash).bind(user_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(new_hash).bind(user_id).execute(p).await?;
             }
         }
         Ok(())
@@ -866,7 +870,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(secret_enc)
                     .bind(en)
                     .bind(recovery_codes_json)
@@ -892,7 +896,7 @@ impl Database {
                 sqlx::query(sql).bind(dis).bind(ga).bind(user_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(dis).bind(ga).bind(user_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(dis).bind(ga).bind(user_id).execute(p).await?;
             }
         }
         Ok(())
@@ -918,7 +922,7 @@ impl Database {
                     .collect()
             }
             DbPool::Postgres(p) => {
-                let rows = sqlx::query(&pg_sql(sql)).bind(tenant_id.unwrap_or("")).fetch_all(p).await?;
+                let rows = sqlx::query(pg_sql(sql)).bind(tenant_id.unwrap_or("")).fetch_all(p).await?;
                 rows.into_iter()
                     .map(|r| {
                         Ok(RoleRecord {
@@ -954,7 +958,7 @@ impl Database {
                 }))
             }
             DbPool::Postgres(p) => {
-                let Some(r) = sqlx::query(&pg_sql(sql)).bind(id).fetch_optional(p).await? else {
+                let Some(r) = sqlx::query(pg_sql(sql)).bind(id).fetch_optional(p).await? else {
                     return Ok(None);
                 };
                 Ok(Some(RoleRecord {
@@ -1095,7 +1099,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&rec.id)
                     .bind(&rec.user_id)
                     .bind(&rec.credential_id)
@@ -1128,7 +1132,7 @@ impl Database {
                     last_used_at: opt_dt(r.get(7)),
                 })
                 .collect()),
-            DbPool::Postgres(p) => Ok(sqlx::query(&pg_sql(sql))
+            DbPool::Postgres(p) => Ok(sqlx::query(pg_sql(sql))
                 .bind(user_id)
                 .fetch_all(p)
                 .await?
@@ -1160,7 +1164,7 @@ impl Database {
                 sqlx::query(sql).bind(passkey_json).bind(sign_count).bind(&now).bind(id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(passkey_json).bind(sign_count).bind(&now).bind(id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(passkey_json).bind(sign_count).bind(&now).bind(id).execute(p).await?;
             }
         }
         Ok(())
@@ -1173,7 +1177,7 @@ impl Database {
                 sqlx::query(sql).bind(passkey_id).bind(user_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(passkey_id).bind(user_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(passkey_id).bind(user_id).execute(p).await?;
             }
         }
         Ok(())
@@ -1222,7 +1226,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&rec.id)
                     .bind(&rec.user_id)
                     .bind(&rec.token_hash)
@@ -1257,7 +1261,7 @@ impl Database {
                 }))
             }
             DbPool::Postgres(p) => {
-                let row = sqlx::query(&pg_sql(sql)).bind(token_hash).fetch_optional(p).await?;
+                let row = sqlx::query(pg_sql(sql)).bind(token_hash).fetch_optional(p).await?;
                 Ok(row.map(|r| WebSessionRecord {
                     id: r.get(0),
                     user_id: r.get(1),
@@ -1293,7 +1297,7 @@ impl Database {
                     created_at: parse_dt(&r.get::<String, _>(8)),
                 })
                 .collect()),
-            DbPool::Postgres(p) => Ok(sqlx::query(&pg_sql(sql))
+            DbPool::Postgres(p) => Ok(sqlx::query(pg_sql(sql))
                 .bind(user_id)
                 .fetch_all(p)
                 .await?
@@ -1320,7 +1324,7 @@ impl Database {
                 sqlx::query(sql).bind(session_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(session_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(session_id).execute(p).await?;
             }
         }
         Ok(())
@@ -1333,7 +1337,7 @@ impl Database {
                 sqlx::query(sql).bind(user_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(user_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(user_id).execute(p).await?;
             }
         }
         Ok(())
@@ -1347,7 +1351,7 @@ impl Database {
                 sqlx::query(sql).bind(&now).bind(session_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(&now).bind(session_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(&now).bind(session_id).execute(p).await?;
             }
         }
         Ok(())
@@ -1375,7 +1379,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&id)
                     .bind(user_id)
                     .bind(token_hash)
@@ -1396,7 +1400,7 @@ impl Database {
                 .fetch_optional(p)
                 .await?
                 .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))),
-            DbPool::Postgres(p) => sqlx::query(&pg_sql(sql))
+            DbPool::Postgres(p) => sqlx::query(pg_sql(sql))
                 .bind(token_hash)
                 .fetch_optional(p)
                 .await?
@@ -1415,7 +1419,7 @@ impl Database {
                 sqlx::query(upd).bind(&now).bind(&id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(upd)).bind(&now).bind(&id).execute(p).await?;
+                sqlx::query(pg_sql(upd)).bind(&now).bind(&id).execute(p).await?;
             }
         }
         Ok(Some(user_id))
@@ -1531,7 +1535,7 @@ impl Database {
                 sqlx::query(sql).bind(id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(id).execute(p).await?;
             }
         }
         Ok(())
@@ -1572,7 +1576,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&rec.id)
                     .bind(&rec.tenant_id)
                     .bind(&rec.bound_user_id)
@@ -1604,7 +1608,7 @@ impl Database {
                 .into_iter()
                 .map(|r| Self::map_token_sqlite(&r))
                 .collect()),
-            DbPool::Postgres(p) => Ok(sqlx::query(&pg_sql(sql))
+            DbPool::Postgres(p) => Ok(sqlx::query(pg_sql(sql))
                 .bind(tenant_id)
                 .fetch_all(p)
                 .await?
@@ -1625,7 +1629,7 @@ impl Database {
                 .fetch_optional(p)
                 .await?
                 .map(|r| Self::map_token_sqlite(&r)),
-            DbPool::Postgres(p) => sqlx::query(&pg_sql(sql))
+            DbPool::Postgres(p) => sqlx::query(pg_sql(sql))
                 .bind(token_hash)
                 .fetch_optional(p)
                 .await?
@@ -1654,7 +1658,7 @@ impl Database {
                 .execute(p)
                 .await?
                 .rows_affected(),
-            DbPool::Postgres(p) => sqlx::query(&pg_sql(upd))
+            DbPool::Postgres(p) => sqlx::query(pg_sql(upd))
                 .bind(&tok.id)
                 .bind(&now)
                 .execute(p)
@@ -1675,7 +1679,7 @@ impl Database {
                 sqlx::query(sql).bind(&now).bind(token_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(&now).bind(token_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(&now).bind(token_id).execute(p).await?;
             }
         }
         Ok(())
@@ -1788,7 +1792,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&dev.id)
                     .bind(&dev.tenant_id)
                     .bind(&dev.owner_user_id)
@@ -1819,7 +1823,7 @@ impl Database {
     }
 
     pub async fn get_device(&self, id: &str) -> Result<Option<DeviceRecord>> {
-        let sql = "SELECT id, tenant_id, owner_user_id, name, os, arch, agent_version, wg_public_key, overlay_ip, state, device_secret_hash, is_escape_endpoint, escape_priority, advertised_routes_json, is_exit_node, exit_priority, selected_exit_node_id, tags_json, last_seen_at, last_activity_at, last_endpoint, posture_json, posture_ok, created_at, key_rotated_at FROM devices WHERE id = ?";
+        let sql = "SELECT id, tenant_id, owner_user_id, name, os, arch, agent_version, wg_public_key, overlay_ip, state, device_secret_hash, is_escape_endpoint, escape_priority, advertised_routes_json, is_exit_node, exit_priority, selected_exit_node_id, tags_json, last_seen_at, last_activity_at, last_endpoint, posture_json, posture_ok, created_at, key_rotated_at, last_rx_bytes, last_tx_bytes, last_handshake_age_secs, transport_mode, last_rtt_ms FROM devices WHERE id = ?";
         match &self.pool {
             DbPool::Sqlite(p) => sqlx::query(sql)
                 .bind(id)
@@ -1827,7 +1831,7 @@ impl Database {
                 .await?
                 .map(|r| Self::map_device_sqlite(&r))
                 .transpose(),
-            DbPool::Postgres(p) => sqlx::query(&pg_sql(sql))
+            DbPool::Postgres(p) => sqlx::query(pg_sql(sql))
                 .bind(id)
                 .fetch_optional(p)
                 .await?
@@ -1837,7 +1841,7 @@ impl Database {
     }
 
     pub async fn list_devices_for_tenant(&self, tenant_id: &str) -> Result<Vec<DeviceRecord>> {
-        let sql = "SELECT id, tenant_id, owner_user_id, name, os, arch, agent_version, wg_public_key, overlay_ip, state, device_secret_hash, is_escape_endpoint, escape_priority, advertised_routes_json, is_exit_node, exit_priority, selected_exit_node_id, tags_json, last_seen_at, last_activity_at, last_endpoint, posture_json, posture_ok, created_at, key_rotated_at FROM devices WHERE tenant_id = ? ORDER BY created_at DESC";
+        let sql = "SELECT id, tenant_id, owner_user_id, name, os, arch, agent_version, wg_public_key, overlay_ip, state, device_secret_hash, is_escape_endpoint, escape_priority, advertised_routes_json, is_exit_node, exit_priority, selected_exit_node_id, tags_json, last_seen_at, last_activity_at, last_endpoint, posture_json, posture_ok, created_at, key_rotated_at, last_rx_bytes, last_tx_bytes, last_handshake_age_secs, transport_mode, last_rtt_ms FROM devices WHERE tenant_id = ? ORDER BY created_at DESC";
         match &self.pool {
             DbPool::Sqlite(p) => sqlx::query(sql)
                 .bind(tenant_id)
@@ -1846,7 +1850,7 @@ impl Database {
                 .into_iter()
                 .map(|r| Self::map_device_sqlite(&r))
                 .collect(),
-            DbPool::Postgres(p) => sqlx::query(&pg_sql(sql))
+            DbPool::Postgres(p) => sqlx::query(pg_sql(sql))
                 .bind(tenant_id)
                 .fetch_all(p)
                 .await?
@@ -1857,7 +1861,7 @@ impl Database {
     }
 
     pub async fn list_all_devices(&self) -> Result<Vec<DeviceRecord>> {
-        let sql = "SELECT id, tenant_id, owner_user_id, name, os, arch, agent_version, wg_public_key, overlay_ip, state, device_secret_hash, is_escape_endpoint, escape_priority, advertised_routes_json, is_exit_node, exit_priority, selected_exit_node_id, tags_json, last_seen_at, last_activity_at, last_endpoint, posture_json, posture_ok, created_at, key_rotated_at FROM devices ORDER BY created_at DESC";
+        let sql = "SELECT id, tenant_id, owner_user_id, name, os, arch, agent_version, wg_public_key, overlay_ip, state, device_secret_hash, is_escape_endpoint, escape_priority, advertised_routes_json, is_exit_node, exit_priority, selected_exit_node_id, tags_json, last_seen_at, last_activity_at, last_endpoint, posture_json, posture_ok, created_at, key_rotated_at, last_rx_bytes, last_tx_bytes, last_handshake_age_secs, transport_mode, last_rtt_ms FROM devices ORDER BY created_at DESC";
         match &self.pool {
             DbPool::Sqlite(p) => sqlx::query(sql)
                 .fetch_all(p)
@@ -1908,7 +1912,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&dev.owner_user_id)
                     .bind(&dev.name)
                     .bind(state_str(dev.state))
@@ -1940,7 +1944,7 @@ impl Database {
                 sqlx::query(sql).bind(device_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(device_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(device_id).execute(p).await?;
             }
         }
         Ok(())
@@ -1972,6 +1976,11 @@ impl Database {
             last_endpoint: r.get(20),
             posture_json: posture_raw.as_deref().map(serde_json::from_str).transpose()?,
             posture_ok: r.get::<i32, _>(22) != 0,
+            last_rx_bytes: r.get(25),
+            last_tx_bytes: r.get(26),
+            last_handshake_age_secs: r.get(27),
+            transport_mode: r.get(28),
+            last_rtt_ms: r.get(29),
             key_rotated_at: opt_dt(r.get(24)),
             created_at: parse_dt(&r.get::<String, _>(23)),
         })
@@ -2003,9 +2012,51 @@ impl Database {
             last_endpoint: r.get(20),
             posture_json: posture_raw.as_deref().map(serde_json::from_str).transpose()?,
             posture_ok: r.get::<i32, _>(22) != 0,
+            last_rx_bytes: r.get(25),
+            last_tx_bytes: r.get(26),
+            last_handshake_age_secs: r.get(27),
+            transport_mode: r.get(28),
+            last_rtt_ms: r.get(29),
             key_rotated_at: opt_dt(r.get(24)),
             created_at: parse_dt(&r.get::<String, _>(23)),
         })
+    }
+
+    pub async fn update_device_telemetry(
+        &self,
+        device_id: &str,
+        rx_bytes: i64,
+        tx_bytes: i64,
+        handshake_age_secs: Option<i64>,
+        transport_mode: Option<&str>,
+        rtt_ms: Option<i64>,
+    ) -> Result<()> {
+        let sql = "UPDATE devices SET last_rx_bytes = ?, last_tx_bytes = ?, last_handshake_age_secs = ?, transport_mode = ?, last_rtt_ms = ? WHERE id = ?";
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                sqlx::query(sql)
+                    .bind(rx_bytes)
+                    .bind(tx_bytes)
+                    .bind(handshake_age_secs)
+                    .bind(transport_mode)
+                    .bind(rtt_ms)
+                    .bind(device_id)
+                    .execute(p)
+                    .await?;
+            }
+            DbPool::Postgres(p) => {
+                sqlx::query(pg_sql(sql))
+                    .bind(rx_bytes)
+                    .bind(tx_bytes)
+                    .bind(handshake_age_secs)
+                    .bind(transport_mode)
+                    .bind(rtt_ms)
+                    .bind(device_id)
+                    .execute(p)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn rotate_device_key(&self, device_id: &str, new_pubkey: &str) -> Result<()> {
@@ -2016,7 +2067,7 @@ impl Database {
                 sqlx::query(sql).bind(new_pubkey).bind(&now).bind(device_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(new_pubkey).bind(&now).bind(device_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(new_pubkey).bind(&now).bind(device_id).execute(p).await?;
             }
         }
         Ok(())
@@ -2030,7 +2081,7 @@ impl Database {
                     .bind(&now).bind(user_id).bind(tid).execute(p).await?;
             }
             (Some(tid), DbPool::Postgres(p)) => {
-                sqlx::query(&pg_sql("UPDATE vpn_sessions SET revoked_at = ? WHERE user_id = ? AND tenant_id = ? AND revoked_at IS NULL"))
+                sqlx::query(pg_sql("UPDATE vpn_sessions SET revoked_at = ? WHERE user_id = ? AND tenant_id = ? AND revoked_at IS NULL"))
                     .bind(&now).bind(user_id).bind(tid).execute(p).await?;
             }
             (None, DbPool::Sqlite(p)) => {
@@ -2038,7 +2089,7 @@ impl Database {
                     .bind(&now).bind(user_id).execute(p).await?;
             }
             (None, DbPool::Postgres(p)) => {
-                sqlx::query(&pg_sql("UPDATE vpn_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL"))
+                sqlx::query(pg_sql("UPDATE vpn_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL"))
                     .bind(&now).bind(user_id).execute(p).await?;
             }
         }
@@ -2085,13 +2136,13 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(revoke_old))
+                sqlx::query(pg_sql(revoke_old))
                     .bind(&started)
                     .bind(&sess.device_id)
                     .bind(&sess.id)
                     .execute(p)
                     .await?;
-                sqlx::query(&pg_sql(ins))
+                sqlx::query(pg_sql(ins))
                     .bind(&sess.id)
                     .bind(&sess.device_id)
                     .bind(&sess.user_id)
@@ -2119,7 +2170,7 @@ impl Database {
                 .fetch_optional(p)
                 .await?
                 .map(|r| Self::map_vpn_session_sqlite(&r))),
-            DbPool::Postgres(p) => Ok(sqlx::query(&pg_sql(sql))
+            DbPool::Postgres(p) => Ok(sqlx::query(pg_sql(sql))
                 .bind(device_id)
                 .fetch_optional(p)
                 .await?
@@ -2158,7 +2209,7 @@ impl Database {
                 sqlx::query(sql).bind(&now).bind(&idle).bind(session_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(&now).bind(&idle).bind(session_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(&now).bind(&idle).bind(session_id).execute(p).await?;
             }
         }
         Ok(())
@@ -2172,7 +2223,7 @@ impl Database {
                 sqlx::query(sql).bind(&now).bind(session_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(&now).bind(session_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(&now).bind(session_id).execute(p).await?;
             }
         }
         Ok(())
@@ -2186,7 +2237,7 @@ impl Database {
                 sqlx::query(sql).bind(&now).bind(session_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(&now).bind(session_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(&now).bind(session_id).execute(p).await?;
             }
         }
         Ok(())
@@ -2249,7 +2300,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&req.id)
                     .bind(&req.device_id)
                     .bind(&req.user_code)
@@ -2284,7 +2335,7 @@ impl Database {
         self.fetch_device_auth(sql, device_code_hash).await
     }
 
-    async fn fetch_device_auth(&self, sql: &str, param: &str) -> Result<Option<DeviceAuthRequestRecord>> {
+    async fn fetch_device_auth(&self, sql: &'static str, param: &str) -> Result<Option<DeviceAuthRequestRecord>> {
         match &self.pool {
             DbPool::Sqlite(p) => Ok(sqlx::query(sql)
                 .bind(param)
@@ -2303,7 +2354,7 @@ impl Database {
                     expires_at: parse_dt(&r.get::<String, _>(9)),
                     created_at: parse_dt(&r.get::<String, _>(10)),
                 })),
-            DbPool::Postgres(p) => Ok(sqlx::query(&pg_sql(sql))
+            DbPool::Postgres(p) => Ok(sqlx::query(pg_sql(sql))
                 .bind(param)
                 .fetch_optional(p)
                 .await?
@@ -2345,7 +2396,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(user_id)
                     .bind(tenant_id)
                     .bind(auth_method)
@@ -2386,7 +2437,7 @@ impl Database {
                     })
                 })
                 .collect(),
-            DbPool::Postgres(p) => sqlx::query(&pg_sql(sql))
+            DbPool::Postgres(p) => sqlx::query(pg_sql(sql))
                 .bind(tenant_id)
                 .fetch_all(p)
                 .await?
@@ -2468,7 +2519,7 @@ impl Database {
                 sqlx::query(sql).bind(id).bind(tenant_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(id).bind(tenant_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(id).bind(tenant_id).execute(p).await?;
             }
         }
         Ok(())
@@ -2496,7 +2547,7 @@ impl Database {
                     })
                 })
                 .collect(),
-            DbPool::Postgres(p) => sqlx::query(&pg_sql(sql))
+            DbPool::Postgres(p) => sqlx::query(pg_sql(sql))
                 .bind(tenant_id)
                 .fetch_all(p)
                 .await?
@@ -2571,7 +2622,7 @@ impl Database {
                 sqlx::query(sql).bind(id).bind(tenant_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(id).bind(tenant_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(id).bind(tenant_id).execute(p).await?;
             }
         }
         Ok(())
@@ -2599,7 +2650,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&r.id)
                     .bind(&r.tenant_id)
                     .bind(&r.user_id)
@@ -2640,7 +2691,7 @@ impl Database {
                     created_at: parse_dt(&r.get::<String, _>(10)),
                 })
                 .collect()),
-            DbPool::Postgres(p) => Ok(sqlx::query(&pg_sql(sql))
+            DbPool::Postgres(p) => Ok(sqlx::query(pg_sql(sql))
                 .bind(tenant_id)
                 .fetch_all(p)
                 .await?
@@ -2682,7 +2733,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(status)
                     .bind(approved_by)
                     .bind(&exp)
@@ -2771,7 +2822,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&b.id)
                     .bind(&b.name)
                     .bind(&b.scope)
@@ -2799,7 +2850,7 @@ impl Database {
                 sqlx::query(sql).bind(id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(id).execute(p).await?;
             }
         }
         Ok(())
@@ -2825,7 +2876,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&c.id)
                     .bind(&c.tenant_id)
                     .bind(&c.user_id)
@@ -2863,7 +2914,7 @@ impl Database {
                     created_at: parse_dt(&r.get::<String, _>(9)),
                 })
                 .collect()),
-            DbPool::Postgres(p) => Ok(sqlx::query(&pg_sql(sql))
+            DbPool::Postgres(p) => Ok(sqlx::query(pg_sql(sql))
                 .bind(tenant_id)
                 .fetch_all(p)
                 .await?
@@ -2892,7 +2943,7 @@ impl Database {
                 sqlx::query(sql).bind(&now).bind(id).bind(tenant_id).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(&now).bind(id).bind(tenant_id).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(&now).bind(id).bind(tenant_id).execute(p).await?;
             }
         }
         Ok(())
@@ -2972,7 +3023,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(next_seq)
                     .bind(&id)
                     .bind(tenant_id)
@@ -3054,9 +3105,9 @@ impl Database {
             DbPool::Postgres(p) => {
                 let psql = pg_sql(sql);
                 let rows = if let Some(tid) = bind_tenant {
-                    sqlx::query(&psql).bind(tid).bind(limit).fetch_all(p).await?
+                    sqlx::query(psql).bind(tid).bind(limit).fetch_all(p).await?
                 } else {
-                    sqlx::query(&psql).bind(limit).fetch_all(p).await?
+                    sqlx::query(psql).bind(limit).fetch_all(p).await?
                 };
                 rows.into_iter()
                     .map(|r| {
@@ -3182,7 +3233,7 @@ impl Database {
                     .await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql))
+                sqlx::query(pg_sql(sql))
                     .bind(&b.id)
                     .bind(&b.filename)
                     .bind(b.size_bytes)
@@ -3329,7 +3380,7 @@ impl Database {
                 sqlx::query(sql).bind(&rec.id).bind(&rec.name).bind(&rec.token_hash).bind(&rec.created_by).bind(&now).execute(p).await?;
             }
             DbPool::Postgres(p) => {
-                sqlx::query(&pg_sql(sql)).bind(&rec.id).bind(&rec.name).bind(&rec.token_hash).bind(&rec.created_by).bind(&now).execute(p).await?;
+                sqlx::query(pg_sql(sql)).bind(&rec.id).bind(&rec.name).bind(&rec.token_hash).bind(&rec.created_by).bind(&now).execute(p).await?;
             }
         }
         Ok(rec)
@@ -3371,7 +3422,7 @@ impl Database {
                 revoked_at: opt_dt(r.get(5)),
                 created_at: parse_dt(&r.get::<String, _>(6)),
             }),
-            DbPool::Postgres(p) => sqlx::query(&pg_sql(sql)).bind(token_hash).fetch_optional(p).await?.map(|r| ScimTokenRecord {
+            DbPool::Postgres(p) => sqlx::query(pg_sql(sql)).bind(token_hash).fetch_optional(p).await?.map(|r| ScimTokenRecord {
                 id: r.get(0),
                 name: r.get(1),
                 token_hash: r.get(2),
@@ -3386,7 +3437,7 @@ impl Database {
             let upd = "UPDATE scim_tokens SET last_used_at = ? WHERE id = ?";
             match &self.pool {
                 DbPool::Sqlite(p) => { let _ = sqlx::query(upd).bind(&now).bind(&rec.id).execute(p).await; }
-                DbPool::Postgres(p) => { let _ = sqlx::query(&pg_sql(upd)).bind(&now).bind(&rec.id).execute(p).await; }
+                DbPool::Postgres(p) => { let _ = sqlx::query(pg_sql(upd)).bind(&now).bind(&rec.id).execute(p).await; }
             }
         }
         Ok(found)
@@ -3397,7 +3448,7 @@ impl Database {
         let sql = "UPDATE scim_tokens SET revoked_at = ? WHERE id = ?";
         match &self.pool {
             DbPool::Sqlite(p) => { sqlx::query(sql).bind(&now).bind(id).execute(p).await?; }
-            DbPool::Postgres(p) => { sqlx::query(&pg_sql(sql)).bind(&now).bind(id).execute(p).await?; }
+            DbPool::Postgres(p) => { sqlx::query(pg_sql(sql)).bind(&now).bind(id).execute(p).await?; }
         }
         Ok(())
     }

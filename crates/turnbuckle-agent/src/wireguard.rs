@@ -118,26 +118,40 @@ pub fn teardown_tunnel(state_dir: &Path, runtime: &mut TunnelRuntimeState) {
     info!("Turnbuckle WireGuard tunnel torn down cleanly.");
 }
 
-pub fn poll_wg_transfer_bytes() -> (u64, u64) {
+pub fn read_wireguard_telemetry() -> (u64, u64, Option<u64>) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        if let Ok(out) = Command::new("wg").args(["show", WG_IFACE_NAME, "transfer"]).output() {
+        if let Ok(out) = Command::new("wg").args(["show", WG_IFACE_NAME, "dump"]).output() {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout);
+                let now_unix = chrono::Utc::now().timestamp();
                 let mut rx = 0u64;
                 let mut tx = 0u64;
-                for line in text.lines() {
-                    let cols: Vec<&str> = line.split_whitespace().collect();
-                    if cols.len() >= 3 {
-                        rx += cols[1].parse::<u64>().unwrap_or(0);
-                        tx += cols[2].parse::<u64>().unwrap_or(0);
+                let mut best_age: Option<u64> = None;
+                // `wg show <iface> dump` peer lines have >= 8 tab-separated columns:
+                // pubkey psk endpoint allowed_ips latest_handshake rx tx keepalive
+                for line in text.lines().skip(1) {
+                    let cols: Vec<&str> = line.split('\t').collect();
+                    if cols.len() >= 7 {
+                        let hs = cols[4].parse::<i64>().unwrap_or(0);
+                        if hs > 0 && now_unix >= hs {
+                            let age = (now_unix - hs) as u64;
+                            best_age = Some(best_age.map(|b| b.min(age)).unwrap_or(age));
+                        }
+                        rx += cols[5].parse::<u64>().unwrap_or(0);
+                        tx += cols[6].parse::<u64>().unwrap_or(0);
                     }
                 }
-                return (rx, tx);
+                return (rx, tx, best_age);
             }
         }
     }
-    (0, 0)
+    (0, 0, None)
+}
+
+pub fn poll_wg_transfer_bytes() -> (u64, u64) {
+    let (rx, tx, _) = read_wireguard_telemetry();
+    (rx, tx)
 }
 
 fn apply_os_wg_interface(conf_path: &Path, payload: &PeerMapPayload) -> Result<()> {

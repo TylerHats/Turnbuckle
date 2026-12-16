@@ -1,0 +1,46 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Turnbuckle VPN Agent"
+           Manufacturer="Turnbuckle"
+           Version="$(var.AppVersion)"
+           UpgradeCode="7a4e6b1d-2f43-4d9d-9a4e-3192a4c7a901"
+           Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Turnbuckle VPN Agent is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Turnbuckle">
+        <Component Id="AgentService" Guid="8a14c210-63df-4187-a865-2e66b30bf701">
+          <File Id="AgentExe" Source="$(var.BinDir)\turnbuckle-agent.exe" KeyPath="yes" />
+          <ServiceInstall Id="TurnbuckleAgentSvc"
+                          Type="ownProcess"
+                          Name="TurnbuckleAgent"
+                          DisplayName="Turnbuckle VPN Service"
+                          Description="Manages encrypted WireGuard tunnels and enterprise zero-trust policies."
+                          Start="auto"
+                          ErrorControl="normal"
+                          Arguments="service" />
+          <ServiceControl Id="TurnbuckleAgentSvcControl"
+                          Start="install"
+                          Stop="both"
+                          Remove="uninstall"
+                          Name="TurnbuckleAgent"
+                          Wait="yes" />
+        </Component>
+
+        <Component Id="TrayApp" Guid="8a14c210-63df-4187-a865-2e66b30bf702">
+          <File Id="TrayExe" Source="$(var.BinDir)\turnbuckle-tray.exe" KeyPath="yes" />
+          <RegistryValue Root="HKLM"
+                         Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                         Name="TurnbuckleTray"
+                         Type="string"
+                         Value="&quot;[INSTALLFOLDER]turnbuckle-tray.exe&quot;" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="ProductFeature" Title="Turnbuckle VPN Client" Level="1">
+      <ComponentRef Id="AgentService" />
+      <ComponentRef Id="TrayApp" />
+    </Feature>
+  </Package>
+</Wix>

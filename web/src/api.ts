@@ -1,5 +1,16 @@
 import type { BrandingConfig } from './types';
 
+export class ApiError extends Error {
+  status: number;
+  code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
 export async function apiFetch<T = unknown>(
   path: string,
   init: RequestInit = {}
@@ -22,7 +33,7 @@ export async function apiFetch<T = unknown>(
   }
   if (!resp.ok) {
     const errObj = data as { error?: string; message?: string } | null;
-    throw new Error(errObj?.message || errObj?.error || `HTTP ${resp.status}`);
+    throw new ApiError(errObj?.message || errObj?.error || `HTTP ${resp.status}`, resp.status, errObj?.error);
   }
   return data as T;
 }

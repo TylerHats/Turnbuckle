@@ -42,9 +42,11 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSStatusBarButton",
     "NSButton",
     "NSControl",
+    "NSView",
     "NSMenu",
     "NSMenuItem",
     "NSImage",
+    "objc2-core-foundation",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",

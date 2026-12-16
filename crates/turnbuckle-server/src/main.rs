@@ -8,7 +8,7 @@ use turnbuckle_server::{build_app_state, build_router, spawn_background_workers,
 #[derive(Parser, Debug)]
 #[command(name = "turnbuckle-server", about = "Turnbuckle Multi-Tenant Enterprise WireGuard Control Plane")]
 struct Args {
-    #[arg(long, env = "TURNBUCKLE_BIND", default_value = "0.0.0.0")]
+    #[arg(long, env = "TURNBUCKLE_BIND", default_value = "127.0.0.1")]
     bind: String,
     #[arg(long, env = "TURNBUCKLE_PORT", default_value_t = 8080)]
     port: u16,

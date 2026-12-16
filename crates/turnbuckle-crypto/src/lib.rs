@@ -15,7 +15,7 @@ use aes_gcm::{
 use anyhow::{anyhow, bail, Context, Result};
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
-    Argon2,
+    Argon2, Params, Version,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use chrono::{DateTime, Utc};
@@ -158,11 +158,14 @@ impl SecretVault {
                 return Ok(Self::from_bytes(out));
             }
         }
-        // Derive deterministic 32-byte key if passphrase was provided
-        let hk = Hkdf::<Sha256>::new(Some(b"turnbuckle-master-passphrase"), raw.as_bytes());
+        // Stretch passphrases / short keys with Argon2id instead of single-pass HKDF
+        let params = Params::new(65_536, 3, 1, Some(32))
+            .map_err(|e| anyhow!("Argon2id params error: {e}"))?;
+        let argon2 = Argon2::new(argon2::Algorithm::Argon2id, Version::V0x13, params);
         let mut out = [0u8; 32];
-        hk.expand(b"master-key", &mut out)
-            .map_err(|e| anyhow!("HKDF expand failure: {e}"))?;
+        argon2
+            .hash_password_into(raw.as_bytes(), b"tb-vault-kdf-v2!", &mut out)
+            .map_err(|e| anyhow!("Argon2id key derivation failure: {e}"))?;
         Ok(Self::from_bytes(out))
     }
 
@@ -553,5 +556,13 @@ mod tests {
         let (u, p, _) = generate_turn_ephemeral_creds(secret, "dev-1", 600);
         assert!(verify_turn_ephemeral_creds(secret, &u, &p));
         assert!(!verify_turn_ephemeral_creds(b"wrong", &u, &p));
+    }
+
+    #[test]
+    fn test_vault_passphrase_argon2id_kdf() {
+        let v1 = SecretVault::parse_key_material("correct-horse-battery-staple").unwrap();
+        let v2 = SecretVault::parse_key_material("correct-horse-battery-staple").unwrap();
+        let ct = v1.encrypt("kdf-test", "hello").unwrap();
+        assert_eq!(v2.decrypt("kdf-test", &ct).unwrap(), "hello");
     }
 }

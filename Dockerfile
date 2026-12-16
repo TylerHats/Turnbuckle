@@ -45,7 +45,7 @@ LABEL org.opencontainers.image.source="https://github.com/TylerHats/Turnbuckle" 
       org.opencontainers.image.revision="${TURNBUCKLE_GIT_COMMIT}"
 
 RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \
-      ca-certificates curl gosu tini wireguard-tools \
+      ca-certificates curl gosu postgresql-client tini wireguard-tools \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd -g 1000 turnbuckle \
     && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin turnbuckle

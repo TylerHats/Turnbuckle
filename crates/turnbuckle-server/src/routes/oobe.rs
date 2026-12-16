@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use turnbuckle_crypto::hash_password;
+use turnbuckle_crypto::{constant_time_eq_hex, hash_password};
 use turnbuckle_proto::{BrandingConfig, RelayNetworkConfig};
 
 use crate::middleware::extract_client_info;
@@ -18,12 +18,43 @@ use crate::state::{AppState, ProxySettings, SmtpSettings};
 #[derive(Serialize)]
 pub struct OobeStatusResponse {
     pub oobe_completed: bool,
+    pub bootstrap_token_required: bool,
     pub detected_host: String,
     pub detected_proto: String,
     pub detected_ip: String,
     pub via_trusted_proxy: bool,
     pub branding: BrandingConfig,
     pub relay: RelayNetworkConfig,
+}
+
+async fn verify_oobe_bootstrap(
+    state: &AppState,
+    headers: &HeaderMap,
+    body_token: Option<&str>,
+) -> Result<(), axum::response::Response> {
+    let expected = state.oobe_bootstrap_token.read().await.clone();
+    let Some(exp) = expected else {
+        return Ok(());
+    };
+    let supplied = headers
+        .get("x-oobe-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| body_token.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("");
+    if !supplied.is_empty() && constant_time_eq_hex(supplied, &exp) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "oobe_bootstrap_token_required",
+                "message": "Valid first-boot setup token (X-Oobe-Token) is required."
+            })),
+        )
+            .into_response())
+    }
 }
 
 pub async fn get_oobe_status(
@@ -34,10 +65,12 @@ pub async fn get_oobe_status(
     let trusted = state.trusted_proxy_nets().await;
     let cinfo = extract_client_info(connect.map(|c| c.0), &headers, &trusted);
     let completed = *state.oobe_completed.read().await;
+    let bootstrap_token_required = state.oobe_bootstrap_token.read().await.is_some();
     let branding = state.branding.read().await.clone();
     let relay = state.relay.get_config().await;
     Json(OobeStatusResponse {
         oobe_completed: completed,
+        bootstrap_token_required,
         detected_host: cinfo.host,
         detected_proto: cinfo.proto,
         detected_ip: cinfo.ip.to_string(),
@@ -52,6 +85,8 @@ pub struct TestProxyReq {
     pub public_url: String,
     pub behind_reverse_proxy: bool,
     pub trusted_proxies: Vec<String>,
+    #[serde(default)]
+    pub bootstrap_token: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -73,6 +108,9 @@ pub async fn test_proxy_setup(
             Json(serde_json::json!({ "error": "OOBE already completed" })),
         )
             .into_response();
+    }
+    if let Err(e) = verify_oobe_bootstrap(&state, &headers, req.bootstrap_token.as_deref()).await {
+        return e;
     }
 
     let nets: Vec<ipnet::IpNet> = req
@@ -147,6 +185,7 @@ pub async fn test_proxy_setup(
 
 pub async fn test_relay_setup(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(cfg): Json<RelayNetworkConfig>,
 ) -> impl IntoResponse {
     if *state.oobe_completed.read().await {
@@ -155,6 +194,9 @@ pub async fn test_relay_setup(
             Json(serde_json::json!({ "error": "OOBE already completed" })),
         )
             .into_response();
+    }
+    if let Err(e) = verify_oobe_bootstrap(&state, &headers, None).await {
+        return e;
     }
 
     if let Err(e) = state.relay.apply_config(cfg).await {
@@ -176,10 +218,13 @@ pub async fn test_relay_setup(
 pub struct TestSmtpReq {
     pub smtp: SmtpSettings,
     pub test_recipient: String,
+    #[serde(default)]
+    pub bootstrap_token: Option<String>,
 }
 
 pub async fn test_smtp_setup(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<TestSmtpReq>,
 ) -> impl IntoResponse {
     if *state.oobe_completed.read().await {
@@ -188,6 +233,9 @@ pub async fn test_smtp_setup(
             Json(serde_json::json!({ "error": "OOBE already completed" })),
         )
             .into_response();
+    }
+    if let Err(e) = verify_oobe_bootstrap(&state, &headers, req.bootstrap_token.as_deref()).await {
+        return e;
     }
     match smtp::send_email(
         &req.smtp,
@@ -220,10 +268,13 @@ pub struct CompleteOobeReq {
     pub admin_password: String,
     pub initial_tenant_name: String,
     pub initial_tenant_slug: String,
+    #[serde(default)]
+    pub bootstrap_token: Option<String>,
 }
 
 pub async fn complete_oobe(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<CompleteOobeReq>,
 ) -> impl IntoResponse {
     let _guard = state.oobe_lock.lock().await;
@@ -233,6 +284,9 @@ pub async fn complete_oobe(
             Json(serde_json::json!({ "error": "OOBE already completed" })),
         )
             .into_response();
+    }
+    if let Err(e) = verify_oobe_bootstrap(&state, &headers, req.bootstrap_token.as_deref()).await {
+        return e;
     }
 
     let pw_hash = match hash_password(&req.admin_password) {
@@ -321,6 +375,8 @@ pub async fn complete_oobe(
     *state.branding.write().await = branding;
     *state.proxy_settings.write().await = req.proxy;
     *state.oobe_completed.write().await = true;
+    *state.oobe_bootstrap_token.write().await = None;
+    let _ = std::fs::remove_file(state.data_dir.join(".oobe-bootstrap-token"));
     let _ = state.relay.apply_config(req.relay).await;
 
     Json(serde_json::json!({ "ok": true, "message": "Turnbuckle setup complete." })).into_response()

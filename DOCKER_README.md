@@ -17,7 +17,9 @@ docker build -t tylerhats/turnbuckle:latest .
 docker compose up -d
 ```
 
-Then point your reverse proxy (Nginx, Caddy, Traefik) to `127.0.0.1:8080` and open your configured HTTPS URL to complete the OOBE setup wizard (including live Reverse Proxy & STUN/STUNS/TURN/TURNS self-tests).
+Then point your reverse proxy (Nginx, Caddy, Traefik) to `127.0.0.1:8080` and open your configured HTTPS URL to complete the OOBE setup wizard (enter the first-boot setup token printed in container logs / `/app/data/.oobe-bootstrap-token`, and run the live Reverse Proxy & STUN/STUNS/TURN/TURNS self-tests).
+
+Multi-node HA deployments are supported using PostgreSQL (`DATABASE_URL=postgres://...`, `TURNBUCKLE_HA_MODE=postgres`) or Redis (`TURNBUCKLE_HA_MODE=redis`, `TURNBUCKLE_REDIS_URL=redis://...`), and the image includes `postgresql-client` (`pg_dump`/`pg_restore`) + `openssh-client` (`sftp`) for real encrypted PostgreSQL backups and off-box S3/SFTP replication.
 
 Published port `127.0.0.1:8080` presents Docker's bridge gateway (e.g. `172.17.0.1`) rather than `127.0.0.1` as the socket peer inside the container. The setup wizard self-test prints that address — add only that gateway address to `trusted_proxies` rather than wide ranges such as `172.16.0.0/12`.
 

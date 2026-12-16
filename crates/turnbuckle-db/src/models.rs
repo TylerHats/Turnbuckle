@@ -153,6 +153,16 @@ pub struct DeviceRecord {
     pub last_endpoint: Option<String>,
     pub posture_json: Option<serde_json::Value>,
     pub posture_ok: bool,
+    #[serde(default)]
+    pub last_rx_bytes: i64,
+    #[serde(default)]
+    pub last_tx_bytes: i64,
+    #[serde(default)]
+    pub last_handshake_age_secs: Option<i64>,
+    #[serde(default)]
+    pub transport_mode: Option<String>,
+    #[serde(default)]
+    pub last_rtt_ms: Option<i64>,
     pub key_rotated_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }

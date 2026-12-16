@@ -52,6 +52,8 @@ enum Commands {
         server: String,
         #[arg(long)]
         token: Option<String>,
+        #[arg(long)]
+        adoption_token: Option<String>,
         #[arg(long, help = "Advertised escape subnet CIDRs (comma-separated)")]
         advertise_routes: Option<String>,
         #[arg(long)]
@@ -119,7 +121,7 @@ async fn main() -> anyhow::Result<()> {
                     let _ = sync_network_and_branding(&client, &mut cfg, &state_dir).await;
                     if let Some(tok) = boot.enrollment_token.as_deref() {
                         info!("Auto-enrolling via pre-keyed bootstrap configuration...");
-                        let _ = enroll_with_server(&client, &mut cfg, &state_dir, Some(tok), None, false).await;
+                        let _ = enroll_with_server(&client, &mut cfg, &state_dir, Some(tok), None, None, false).await;
                     }
                 }
             }
@@ -147,6 +149,10 @@ async fn main() -> anyhow::Result<()> {
                 peer_count: 0,
                 rx_bytes: 0,
                 tx_bytes: 0,
+                transport_mode: None,
+                wg_handshake_age_secs: None,
+                rtt_ms: None,
+                is_admin: false,
                 agent_version: env!("CARGO_PKG_VERSION").to_string(),
             };
             let cfg_arc = Arc::new(RwLock::new(cfg));
@@ -163,6 +169,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::Enroll {
             server,
             token,
+            adoption_token,
             advertise_routes,
             exit_node,
         } => {
@@ -175,7 +182,7 @@ async fn main() -> anyhow::Result<()> {
                     .filter(|x| !x.is_empty())
                     .collect()
             });
-            let res = enroll_with_server(&client, &mut cfg, &state_dir, token.as_deref(), routes, exit_node).await?;
+            let res = enroll_with_server(&client, &mut cfg, &state_dir, token.as_deref(), adoption_token.as_deref(), routes, exit_node).await?;
             println!(
                 "Enrolled device {} (state={:?}, overlay_ip={})",
                 res.device_id, res.state, res.overlay_ip

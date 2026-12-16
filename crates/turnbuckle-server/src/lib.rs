@@ -20,14 +20,14 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tracing::{error, info};
-use turnbuckle_crypto::SecretVault;
+use turnbuckle_crypto::{random_token_urlsafe, SecretVault};
 use turnbuckle_db::Database;
 use turnbuckle_proto::{BrandingConfig, ControlWsMessage, DeviceState, RelayNetworkConfig, SessionAuthMode};
 use turnbuckle_relay::RelayManager;
 
 use middleware::{oobe_gate_middleware, security_headers_middleware};
 use routes::{admin, agent, auth, downloads, observability, oobe, scim, self_service, tenants};
-use services::{backup, peermap, updater};
+use services::{backup, ha, peermap, updater};
 use state::{
     AppState, BackupScheduleSettings, ControlHub, DownloadSafetySettings, ProxySettings, RateLimiter,
     ServerRelayOracle, UpdaterSettings,
@@ -71,6 +71,35 @@ pub async fn build_app_state(cfg: &ServerConfig) -> anyhow::Result<AppState> {
         .get_setting_secret::<DownloadSafetySettings>(&vault, "download_safety")
         .await?
         .unwrap_or_default();
+    let oobe_done: bool = db.get_setting("oobe_completed").await?.unwrap_or(false);
+    let bootstrap_token = if oobe_done {
+        None
+    } else if let Ok(env_tok) = std::env::var("TURNBUCKLE_OOBE_TOKEN") {
+        let trimmed = env_tok.trim().to_string();
+        if trimmed.is_empty() { None } else { Some(trimmed) }
+    } else {
+        let tok_path = cfg.data_dir.join(".oobe-bootstrap-token");
+        let tok = if let Ok(existing) = std::fs::read_to_string(&tok_path) {
+            let t = existing.trim().to_string();
+            if t.is_empty() { random_token_urlsafe(24) } else { t }
+        } else {
+            let t = random_token_urlsafe(24);
+            let _ = std::fs::write(&tok_path, &t);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600));
+            }
+            t
+        };
+        info!(
+            "First-boot OOBE Setup Token (enter in wizard or send via X-Oobe-Token): {tok}"
+        );
+        Some(tok)
+    };
+
+    let (ha_mode, ha_redis_url) = ha::resolve_ha_mode(!db.is_sqlite());
+    let ha_node_id = uuid::Uuid::new_v4().to_string();
 
     let state = AppState {
         db,
@@ -85,8 +114,9 @@ pub async fn build_app_state(cfg: &ServerConfig) -> anyhow::Result<AppState> {
         http_port: cfg.http_port,
         version: env!("CARGO_PKG_VERSION").to_string(),
         started_at: Utc::now(),
-        oobe_completed: Arc::new(RwLock::new(false)),
+        oobe_completed: Arc::new(RwLock::new(oobe_done)),
         oobe_lock: Arc::new(Mutex::new(())),
+        oobe_bootstrap_token: Arc::new(RwLock::new(bootstrap_token)),
         proxy_settings: Arc::new(RwLock::new(ProxySettings::default())),
         branding: Arc::new(RwLock::new(BrandingConfig::default())),
         download_semaphore: Arc::new(Semaphore::new(safety.global_max_concurrent_streams.max(4))),
@@ -95,6 +125,10 @@ pub async fn build_app_state(cfg: &ServerConfig) -> anyhow::Result<AppState> {
         pending_webauthn_reg: Arc::new(RwLock::new(HashMap::new())),
         pending_webauthn_auth: Arc::new(RwLock::new(HashMap::new())),
         pending_download_tickets: Arc::new(RwLock::new(HashMap::new())),
+        pending_adoption_tokens: Arc::new(RwLock::new(HashMap::new())),
+        ha_mode,
+        ha_node_id,
+        ha_redis_url,
         http_client: reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()?,
@@ -165,6 +199,7 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/self/sessions", get(self_service::list_my_sessions))
         .route("/self/sessions/:id", delete(self_service::delete_my_session))
         .route("/self/passkeys/:id", delete(self_service::delete_my_passkey))
+        .route("/self/adoption-token", post(self_service::create_adoption_token))
         // Tenants
         .route("/tenants", get(tenants::list_tenants).post(tenants::create_tenant))
         .route("/tenants/:tenant_id", get(tenants::get_tenant_detail).put(tenants::update_tenant).delete(tenants::delete_tenant))
@@ -202,6 +237,8 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/admin/backups/schedule", put(admin::update_backup_schedule))
         .route("/admin/backups/download/:filename", get(admin::download_backup_file))
         .route("/admin/backups/inspect", post(admin::inspect_backup_upload))
+        .route("/admin/backups/verify/:filename", post(admin::verify_backup_admin))
+        .route("/admin/backups/sync-offbox/:filename", post(admin::sync_offbox_backup_admin))
         .route("/admin/backups/restore", post(admin::restore_backup_upload))
         .route("/admin/updates", put(admin::update_updater_settings))
         .route("/admin/updates/check", post(admin::check_updates_admin))
@@ -278,9 +315,17 @@ async fn serve_spa(uri: Uri, web_dir: PathBuf) -> Response {
         if candidate.is_file() {
             if let Ok(bytes) = std::fs::read(&candidate) {
                 let mime = mime_guess::from_path(&candidate).first_or_octet_stream();
+                let cache_ctl = if path.starts_with("assets/") {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "public, max-age=3600"
+                };
                 return (
                     StatusCode::OK,
-                    [(header::CONTENT_TYPE, mime.as_ref().to_string())],
+                    [
+                        (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                        (header::CACHE_CONTROL, cache_ctl.to_string()),
+                    ],
                     bytes,
                 )
                     .into_response();
@@ -289,7 +334,15 @@ async fn serve_spa(uri: Uri, web_dir: PathBuf) -> Response {
     }
     let index = web_dir.join("index.html");
     if let Ok(html) = std::fs::read_to_string(&index) {
-        return Html(html).into_response();
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
+                (header::CACHE_CONTROL, "no-cache".to_string()),
+            ],
+            html,
+        )
+            .into_response();
     }
     Html(
         "<!doctype html><html><body style='font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:3rem'>\
@@ -298,8 +351,16 @@ async fn serve_spa(uri: Uri, web_dir: PathBuf) -> Response {
     .into_response()
 }
 
-/// Spawns background loops for session expiry + 15-min warning, bridge/JIT expiration, and scheduled backups.
+/// Spawns background loops for HA event bus, session expiry + 15-min warning, bridge/JIT expiration, and scheduled backups.
 pub fn spawn_background_workers(state: AppState) {
+    let (ha_tx, ha_rx) = tokio::sync::mpsc::unbounded_channel();
+    let ha_hub = state.hub.clone();
+    let ha_state = state.clone();
+    tokio::spawn(async move {
+        ha_hub.set_ha_sender(ha_tx).await;
+        ha::start_ha_cluster_bus(ha_state, ha_rx).await;
+    });
+
     // 1. Rolling-window & fixed VPN session expiry + advance notifications (every 30s)
     let st1 = state.clone();
     tokio::spawn(async move {
@@ -370,7 +431,7 @@ pub fn spawn_background_workers(state: AppState) {
             // Scheduled backups check (minute-granularity cron match)
             if let Ok(Some(sched)) = st1
                 .db
-                .get_setting::<BackupScheduleSettings>("backup_schedule")
+                .get_setting_secret::<BackupScheduleSettings>(&st1.vault, "backup_schedule")
                 .await
             {
                 if sched.enabled {
@@ -487,7 +548,8 @@ mod tests {
         let rz = app.clone().oneshot(Request::builder().uri("/api/readyz").body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(rz.status(), StatusCode::OK);
 
-        // 2. Complete OOBE concurrently (only 1 succeeds with 200, second gets 409 CONFLICT)
+        // 2. OOBE requires valid first-boot bootstrap token; concurrent OOBE allows only 1 winner (200 vs 409)
+        let oobe_tok = state.oobe_bootstrap_token.read().await.clone().unwrap();
         let oobe_body = serde_json::json!({
             "app_name": "Turnbuckle Test",
             "proxy": { "public_url": "http://127.0.0.1:18080", "trusted_proxies": ["127.0.0.1/32"], "behind_reverse_proxy": false },
@@ -498,11 +560,26 @@ mod tests {
             "initial_tenant_name": "Primary Tenant",
             "initial_tenant_slug": "primary"
         });
+        let unauth_oobe = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/oobe/complete")
+                    .header("content-type", "application/json")
+                    .body(Body::from(oobe_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_oobe.status(), StatusCode::UNAUTHORIZED);
+
         let mk_oobe = |b: String| {
             Request::builder()
                 .method("POST")
                 .uri("/api/oobe/complete")
                 .header("content-type", "application/json")
+                .header("x-oobe-token", &oobe_tok)
                 .body(Body::from(b))
                 .unwrap()
         };
@@ -560,8 +637,30 @@ mod tests {
         let tok_json: serde_json::Value = serde_json::from_slice(&tok_bytes).unwrap();
         let plain_tok = tok_json["plaintext_token"].as_str().unwrap().to_string();
 
-        // 5. Enroll device with floating token -> state must be FloatingUnassigned & peer map must have ZERO peers
+        // 5. Tokenless enrollment is rejected (401) by default; floating token -> FloatingUnassigned & ZERO peers; adoption_token succeeds
         let kp = generate_wireguard_keypair();
+        let tokenless_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/agent/enroll")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "name": "rogue-box",
+                            "os": "linux",
+                            "arch": "amd64",
+                            "wg_public_key": kp.public_key_b64
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tokenless_res.status(), StatusCode::UNAUTHORIZED);
+
         let enroll_res = app
             .clone()
             .oneshot(
@@ -655,11 +754,13 @@ mod tests {
             .unwrap();
         assert_eq!(dl_file.status(), StatusCode::OK);
 
-        // 7. Encrypted backup creation & inspection
+        // 7. Encrypted backup creation, inspection & verification
         let bak = backup::create_backup(&state, "test", true).await.unwrap();
         let bak_bytes = std::fs::read(state.backups_dir.join(&bak.filename)).unwrap();
         let manifest = backup::inspect_backup_bytes(&state, &bak_bytes).unwrap();
         assert!(manifest.files.contains(&"turnbuckle.db".to_string()));
+        let ver = backup::verify_backup_file(&state, &bak.filename).unwrap();
+        assert!(ver.ok && ver.db_header_ok);
 
         // 8. PR #11 & Security Hardening Regressions (CSRF Origin, Tenant RBAC escalation, WG revoke IDOR, TOTP re-enroll, SCIM 2.0, Key rotation, Metrics)
         let missing_origin = app
@@ -896,6 +997,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(step_allowed.status(), StatusCode::OK);
+
+        // Zero-Trust ACLs hide static WireGuard peers unless an ACL allows them
+        let mut tenant_obj = state.db.get_tenant(tid).await.unwrap().unwrap();
+        tenant_obj.modules.zero_trust_acls = true;
+        state.db.update_tenant(&tenant_obj).await.unwrap();
+        // Activate floating device & test static WG peer suppression when Zero-Trust ACLs have default deny
+        let mut drec = state.db.get_device(&dev_id).await.unwrap().unwrap();
+        drec.state = DeviceState::Active;
+        drec.owner_user_id = Some(state.db.get_user_by_email("root@example.com").await.unwrap().unwrap().id);
+        state.db.update_device(&drec).await.unwrap();
+        state.db.upsert_vpn_session(&turnbuckle_db::VpnSessionRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            device_id: dev_id.clone(),
+            user_id: drec.owner_user_id.clone().unwrap(),
+            tenant_id: tid.to_string(),
+            auth_method: "test".to_string(),
+            mfa_verified: true,
+            started_at: Utc::now(),
+            last_activity_at: Utc::now(),
+            idle_expires_at: None,
+            hard_expires_at: None,
+            warned_at: None,
+            revoked_at: None,
+        }).await.unwrap();
+        let zt_pm = peermap::compile_peer_map_for_device(&state, &dev_id).await.unwrap();
+        assert!(zt_pm.peers.is_empty(), "static WG peer must be filtered by default-deny Zero-Trust ACLs");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

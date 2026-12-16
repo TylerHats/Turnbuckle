@@ -1,5 +1,21 @@
 export type ThemeMode = 'system' | 'light' | 'dark';
 
+export interface TrayCustomLink {
+  label: string;
+  url: string;
+}
+
+export interface TrayDesignConfig {
+  show_tenant_switcher: boolean;
+  show_exit_nodes: boolean;
+  show_telemetry: boolean;
+  show_portal_link: boolean;
+  show_admin_link_for_admins: boolean;
+  custom_links: TrayCustomLink[];
+  header_template: string;
+  accent_color?: string | null;
+}
+
 export interface BrandingConfig {
   app_name: string;
   tagline: string;
@@ -11,6 +27,7 @@ export interface BrandingConfig {
   tray_light_url: string;
   tray_dark_url: string;
   favicon_url: string;
+  tray_design?: TrayDesignConfig;
   revision: number;
 }
 
@@ -74,6 +91,8 @@ export interface SessionAuthPolicy {
   require_oidc: boolean;
   allow_local_auth: boolean;
   require_admin_device_approval: boolean;
+  wg_key_rotation_days?: number;
+  floating_device_expiry_hours?: number;
 }
 
 export interface LocalBypassRule {
@@ -109,6 +128,7 @@ export interface PosturePolicy {
   min_windows_build: number | null;
   min_macos_version: string | null;
   min_linux_kernel: string | null;
+  min_agent_version?: string | null;
   require_disk_encryption: boolean;
   require_firewall_enabled: boolean;
   require_domain_or_mdm_join: boolean;
@@ -150,5 +170,10 @@ export interface DeviceRecord {
   last_activity_at: string | null;
   last_endpoint: string | null;
   posture_ok: boolean;
+  last_rx_bytes?: number;
+  last_tx_bytes?: number;
+  last_handshake_age_secs?: number | null;
+  transport_mode?: string;
+  last_rtt_ms?: number | null;
   created_at: string;
 }

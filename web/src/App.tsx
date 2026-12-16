@@ -1,14 +1,27 @@
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, lazy, useEffect, useState } from 'react';
 import { LogOut, Download, UserCheck, Building, Settings } from 'lucide-react';
 import { apiFetch, applyBrandingToDocument } from './api';
 import type { BrandingConfig, TenantMembership, UserRecord } from './types';
-import { OobeWizard } from './pages/OobeWizard';
 import { LoginPage } from './pages/LoginPage';
-import { PublicDownloadPage } from './pages/PublicDownloadPage';
-import { DeviceAuthPage } from './pages/DeviceAuthPage';
-import { SelfServicePage } from './pages/SelfServicePage';
-import { TenantConsole } from './pages/TenantConsole';
-import { SystemAdmin } from './pages/SystemAdmin';
+
+const OobeWizard = lazy(() =>
+  import('./pages/OobeWizard').then((m) => ({ default: m.OobeWizard }))
+);
+const PublicDownloadPage = lazy(() =>
+  import('./pages/PublicDownloadPage').then((m) => ({ default: m.PublicDownloadPage }))
+);
+const DeviceAuthPage = lazy(() =>
+  import('./pages/DeviceAuthPage').then((m) => ({ default: m.DeviceAuthPage }))
+);
+const SelfServicePage = lazy(() =>
+  import('./pages/SelfServicePage').then((m) => ({ default: m.SelfServicePage }))
+);
+const TenantConsole = lazy(() =>
+  import('./pages/TenantConsole').then((m) => ({ default: m.TenantConsole }))
+);
+const SystemAdmin = lazy(() =>
+  import('./pages/SystemAdmin').then((m) => ({ default: m.SystemAdmin }))
+);
 
 export const App: React.FC = () => {
   const [branding, setBranding] = useState<BrandingConfig>({
@@ -82,12 +95,26 @@ export const App: React.FC = () => {
     return <div className="min-h-screen flex items-center justify-center text-sm opacity-75">Loading {branding.app_name}...</div>;
   }
 
+  const pageFallback = (
+    <div className="min-h-screen flex items-center justify-center text-sm opacity-75">
+      Loading {branding.app_name}...
+    </div>
+  );
+
   if (!oobeCompleted) {
-    return <OobeWizard branding={branding} onComplete={refreshSessionAndHealth} />;
+    return (
+      <Suspense fallback={pageFallback}>
+        <OobeWizard branding={branding} onComplete={refreshSessionAndHealth} />
+      </Suspense>
+    );
   }
 
   if (prekeyedMatch) {
-    return <PublicDownloadPage prekeyedToken={prekeyedMatch[1]} />;
+    return (
+      <Suspense fallback={pageFallback}>
+        <PublicDownloadPage prekeyedToken={prekeyedMatch[1]} />
+      </Suspense>
+    );
   }
 
   const resetTokenPresent =
@@ -103,7 +130,11 @@ export const App: React.FC = () => {
   }
 
   if (view === 'downloads' || (!user && path.startsWith('/download'))) {
-    return <PublicDownloadPage onBackToLogin={() => { window.history.pushState({}, '', '/'); setView('self'); }} />;
+    return (
+      <Suspense fallback={pageFallback}>
+        <PublicDownloadPage onBackToLogin={() => { window.history.pushState({}, '', '/'); setView('self'); }} />
+      </Suspense>
+    );
   }
 
   if (!user) {
@@ -165,18 +196,20 @@ export const App: React.FC = () => {
       </header>
 
       <main className="max-w-7xl w-full mx-auto p-6 flex-1">
-        {view === 'device-auth' && <DeviceAuthPage memberships={memberships} />}
-        {view === 'self' && <SelfServicePage user={user} memberships={memberships} passkeys={passkeys} onRefreshMe={refreshSessionAndHealth} />}
-        {view === 'tenant' && activeTenantId && <TenantConsole tenantId={activeTenantId} />}
-        {view === 'admin' && user.is_global_admin && (
-          <SystemAdmin
-            onBrandingChanged={(b) => {
-              setBranding(b);
-              applyBrandingToDocument(b);
-            }}
-            onTenantsChanged={refreshSessionAndHealth}
-          />
-        )}
+        <Suspense fallback={<div className="py-12 text-center text-sm opacity-75">Loading view...</div>}>
+          {view === 'device-auth' && <DeviceAuthPage memberships={memberships} />}
+          {view === 'self' && <SelfServicePage user={user} memberships={memberships} passkeys={passkeys} onRefreshMe={refreshSessionAndHealth} />}
+          {view === 'tenant' && activeTenantId && <TenantConsole tenantId={activeTenantId} />}
+          {view === 'admin' && user.is_global_admin && (
+            <SystemAdmin
+              onBrandingChanged={(b) => {
+                setBranding(b);
+                applyBrandingToDocument(b);
+              }}
+              onTenantsChanged={refreshSessionAndHealth}
+            />
+          )}
+        </Suspense>
       </main>
     </div>
   );

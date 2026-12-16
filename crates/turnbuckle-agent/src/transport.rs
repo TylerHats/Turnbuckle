@@ -22,7 +22,7 @@ use crate::dns::{collect_local_interfaces, evaluate_dns_and_network_rules};
 use crate::ipc::IpcResponse;
 use crate::ota::perform_ota_update;
 use crate::posture::collect_posture_report;
-use crate::wireguard::{apply_peer_map, poll_wg_transfer_bytes, teardown_tunnel, TunnelRuntimeState};
+use crate::wireguard::{apply_peer_map, read_wireguard_telemetry, teardown_tunnel, TunnelRuntimeState};
 
 #[derive(Deserialize)]
 struct NetworkConfigResp {
@@ -42,7 +42,13 @@ pub async fn sync_network_and_branding(
             }
         }
     }
-    if let Ok(resp) = client.get(format!("{base}/api/agent/branding")).send().await {
+    let mut brand_req = client.get(format!("{base}/api/agent/branding"));
+    if let (Some(did), Some(dsec)) = (cfg.device_id.as_deref(), cfg.device_secret.as_deref()) {
+        brand_req = brand_req
+            .header("x-device-id", did)
+            .header("x-device-secret", dsec);
+    }
+    if let Ok(resp) = brand_req.send().await {
         if resp.status().is_success() {
             if let Ok(b) = resp.json::<BrandingConfig>().await {
                 cfg.branding = b.clone();
@@ -87,6 +93,7 @@ pub async fn enroll_with_server(
     cfg: &mut AgentStateConfig,
     state_dir: &Path,
     enrollment_token: Option<&str>,
+    adoption_token: Option<&str>,
     advertised_routes: Option<Vec<String>>,
     is_exit_node: bool,
 ) -> Result<EnrollResponse> {
@@ -98,6 +105,7 @@ pub async fn enroll_with_server(
         "agent_version": env!("CARGO_PKG_VERSION"),
         "wg_public_key": cfg.wg_public_key_b64,
         "enrollment_token": enrollment_token,
+        "adoption_token": adoption_token,
         "advertised_routes": advertised_routes,
         "is_exit_node": is_exit_node
     });
@@ -267,12 +275,12 @@ pub async fn run_daemon_loop(
                         public_addr: pub_addr,
                         local_addrs: vec![],
                     };
-                    let _ = ws_tx.send(Message::Text(serde_json::to_string(&msg)?)).await;
+                    let _ = ws_tx.send(Message::Text(serde_json::to_string(&msg)?.into())).await;
                 }
                 let posture_msg = ControlWsMessage::PostureSubmission {
                     report: collect_posture_report(),
                 };
-                let _ = ws_tx.send(Message::Text(serde_json::to_string(&posture_msg)?)).await;
+                let _ = ws_tx.send(Message::Text(serde_json::to_string(&posture_msg)?.into())).await;
 
                 let mut hb_tick = interval(Duration::from_secs(20));
                 let mut dns_tick = interval(Duration::from_secs(10));
@@ -372,7 +380,7 @@ pub async fn run_daemon_loop(
                                             }
                                             ControlWsMessage::RequestPostureRefresh => {
                                                 let m = ControlWsMessage::PostureSubmission { report: collect_posture_report() };
-                                                let _ = ws_tx.send(Message::Text(serde_json::to_string(&m)?)).await;
+                                                let _ = ws_tx.send(Message::Text(serde_json::to_string(&m)?.into())).await;
                                             }
                                             _ => {}
                                         }
@@ -387,23 +395,39 @@ pub async fn run_daemon_loop(
                             }
                         }
                         _ = hb_tick.tick() => {
-                            let (rx, tx) = poll_wg_transfer_bytes();
+                            let (rx, tx, handshake_age) = read_wireguard_telemetry();
                             let active_delta = rx != last_rx || tx != last_tx;
                             last_rx = rx;
                             last_tx = tx;
                             runtime.rx_bytes = rx;
                             runtime.tx_bytes = tx;
+                            let transport_mode = if !runtime.tunnel_up {
+                                Some("disconnected".to_string())
+                            } else if handshake_age.map(|a| a <= 180).unwrap_or(false) {
+                                Some("direct_p2p".to_string())
+                            } else if latest_peermap.as_ref().and_then(|p| p.turn_credentials.as_ref()).is_some() {
+                                Some("turn_relay".to_string())
+                            } else if latest_peermap.as_ref().and_then(|p| p.wss_relay_ticket.as_ref()).is_some() {
+                                Some("wss_relay".to_string())
+                            } else {
+                                Some("direct_p2p".to_string())
+                            };
                             {
                                 let mut snap = snapshot.write().await;
                                 snap.rx_bytes = rx;
                                 snap.tx_bytes = tx;
+                                snap.wg_handshake_age_secs = handshake_age;
+                                snap.transport_mode = transport_mode.clone();
                             }
                             let hb = ControlWsMessage::ActivityHeartbeat {
                                 rx_bytes: rx,
                                 tx_bytes: tx,
                                 user_active: active_delta || runtime.tunnel_up,
+                                wg_handshake_age_secs: handshake_age,
+                                transport_mode,
+                                rtt_ms: None,
                             };
-                            if ws_tx.send(Message::Text(serde_json::to_string(&hb)?)).await.is_err() {
+                            if ws_tx.send(Message::Text(serde_json::to_string(&hb)?.into())).await.is_err() {
                                 break;
                             }
                         }
@@ -439,7 +463,7 @@ pub async fn run_daemon_loop(
                                 }
                                 AgentIpcRequest::SelectExitNode { device_id } => {
                                     let m = ControlWsMessage::SelectExitNode { exit_node_device_id: device_id };
-                                    let _ = ws_tx.send(Message::Text(serde_json::to_string(&m)?)).await;
+                                    let _ = ws_tx.send(Message::Text(serde_json::to_string(&m)?.into())).await;
                                 }
                                 AgentIpcRequest::SwitchTenant { tenant_id } => {
                                     let c = cfg.read().await.clone();

@@ -29,7 +29,9 @@ pub async fn readyz(State(state): State<AppState>) -> impl IntoResponse {
             Json(serde_json::json!({
                 "status": "ready",
                 "oobe_completed": *state.oobe_completed.read().await,
-                "tenants": tenants.len()
+                "tenants": tenants.len(),
+                "ha_mode": state.ha_mode,
+                "ha_node_id": state.ha_node_id
             })),
         )
             .into_response(),

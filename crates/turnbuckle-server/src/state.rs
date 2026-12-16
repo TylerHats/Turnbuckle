@@ -139,6 +139,19 @@ pub struct BackupScheduleSettings {
     pub cron_expr: String, // e.g. "0 0 3 * * *" (daily 03:00)
     pub retention_count: usize,
     pub encrypt_archives: bool,
+    pub offbox_enabled: bool,
+    pub offbox_provider: String, // none | s3 | sftp
+    pub s3_endpoint: String,
+    pub s3_region: String,
+    pub s3_bucket: String,
+    pub s3_prefix: String,
+    pub s3_access_key: String,
+    pub s3_secret_key: String,
+    pub sftp_host: String,
+    pub sftp_port: u16,
+    pub sftp_user: String,
+    pub sftp_remote_dir: String,
+    pub sftp_key_path: String,
 }
 
 impl Default for BackupScheduleSettings {
@@ -148,6 +161,19 @@ impl Default for BackupScheduleSettings {
             cron_expr: "0 0 3 * * *".to_string(),
             retention_count: 14,
             encrypt_archives: true,
+            offbox_enabled: false,
+            offbox_provider: "none".to_string(),
+            s3_endpoint: String::new(),
+            s3_region: "us-east-1".to_string(),
+            s3_bucket: String::new(),
+            s3_prefix: "turnbuckle-backups".to_string(),
+            s3_access_key: String::new(),
+            s3_secret_key: String::new(),
+            sftp_host: String::new(),
+            sftp_port: 22,
+            sftp_user: String::new(),
+            sftp_remote_dir: String::new(),
+            sftp_key_path: String::new(),
         }
     }
 }
@@ -194,6 +220,7 @@ pub struct SecuritySettings {
     pub require_admin_step_up_mfa: bool,
     pub step_up_window_secs: u64,
     pub metrics_token: String,
+    pub allow_tokenless_enrollment: bool,
 }
 
 impl Default for SecuritySettings {
@@ -202,6 +229,7 @@ impl Default for SecuritySettings {
             require_admin_step_up_mfa: false,
             step_up_window_secs: 600,
             metrics_token: String::new(),
+            allow_tokenless_enrollment: false,
         }
     }
 }
@@ -237,6 +265,12 @@ impl Default for SiemSettings {
     }
 }
 
+#[derive(Clone)]
+pub struct HaClusterOutbound {
+    pub target_device_ids: Option<Vec<String>>,
+    pub msg: ControlWsMessage,
+}
+
 /// Live WSS connected device session & relay adjacency table.
 #[derive(Default)]
 pub struct ControlHub {
@@ -244,17 +278,22 @@ pub struct ControlHub {
     /// Map of src_wg_pubkey_bytes -> set of authorized dst_wg_pubkey_bytes.
     pub relay_adjacency: RwLock<HashMap<[u8; 32], HashSet<[u8; 32]>>>,
     pub online_device_ids: RwLock<HashSet<String>>,
+    pub ha_bus: RwLock<Option<mpsc::UnboundedSender<HaClusterOutbound>>>,
 }
 
 impl ControlHub {
-    pub async fn send_to_device(&self, device_id: &str, msg: ControlWsMessage) {
+    pub async fn set_ha_sender(&self, tx: mpsc::UnboundedSender<HaClusterOutbound>) {
+        *self.ha_bus.write().await = Some(tx);
+    }
+
+    pub async fn local_send_to_device(&self, device_id: &str, msg: ControlWsMessage) {
         let sender = self.agent_senders.read().await.get(device_id).cloned();
         if let Some(tx) = sender {
             let _ = tx.try_send(msg);
         }
     }
 
-    pub async fn send_to_devices(&self, device_ids: &[String], msg: ControlWsMessage) {
+    pub async fn local_send_to_devices(&self, device_ids: &[String], msg: ControlWsMessage) {
         let guard = self.agent_senders.read().await;
         for id in device_ids {
             if let Some(tx) = guard.get(id) {
@@ -263,10 +302,42 @@ impl ControlHub {
         }
     }
 
-    pub async fn broadcast(&self, msg: ControlWsMessage) {
+    pub async fn local_broadcast(&self, msg: ControlWsMessage) {
         let senders: Vec<_> = self.agent_senders.read().await.values().cloned().collect();
         for tx in senders {
             let _ = tx.try_send(msg.clone());
+        }
+    }
+
+    pub async fn send_to_device(&self, device_id: &str, msg: ControlWsMessage) {
+        self.local_send_to_device(device_id, msg.clone()).await;
+        if let Some(ha) = self.ha_bus.read().await.as_ref() {
+            let _ = ha.send(HaClusterOutbound {
+                target_device_ids: Some(vec![device_id.to_string()]),
+                msg,
+            });
+        }
+    }
+
+    pub async fn send_to_devices(&self, device_ids: &[String], msg: ControlWsMessage) {
+        self.local_send_to_devices(device_ids, msg.clone()).await;
+        if !device_ids.is_empty() {
+            if let Some(ha) = self.ha_bus.read().await.as_ref() {
+                let _ = ha.send(HaClusterOutbound {
+                    target_device_ids: Some(device_ids.to_vec()),
+                    msg,
+                });
+            }
+        }
+    }
+
+    pub async fn broadcast(&self, msg: ControlWsMessage) {
+        self.local_broadcast(msg.clone()).await;
+        if let Some(ha) = self.ha_bus.read().await.as_ref() {
+            let _ = ha.send(HaClusterOutbound {
+                target_device_ids: None,
+                msg,
+            });
         }
     }
 
@@ -379,6 +450,13 @@ pub struct PendingTotpEnrollment {
 }
 
 #[derive(Clone)]
+pub struct PendingAdoptionToken {
+    pub user_id: String,
+    pub tenant_id: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
 pub struct AppState {
     pub db: Database,
     pub vault: SecretVault,
@@ -394,6 +472,7 @@ pub struct AppState {
     pub started_at: DateTime<Utc>,
     pub oobe_completed: Arc<RwLock<bool>>,
     pub oobe_lock: Arc<Mutex<()>>,
+    pub oobe_bootstrap_token: Arc<RwLock<Option<String>>>,
     pub proxy_settings: Arc<RwLock<ProxySettings>>,
     pub branding: Arc<RwLock<BrandingConfig>>,
     pub download_semaphore: Arc<tokio::sync::Semaphore>,
@@ -402,6 +481,10 @@ pub struct AppState {
     pub pending_webauthn_reg: Arc<RwLock<HashMap<String, PendingWebauthnReg>>>,
     pub pending_webauthn_auth: Arc<RwLock<HashMap<String, PendingWebauthnAuth>>>,
     pub pending_download_tickets: Arc<RwLock<HashMap<String, PendingDownloadTicket>>>,
+    pub pending_adoption_tokens: Arc<RwLock<HashMap<String, PendingAdoptionToken>>>,
+    pub ha_mode: String,
+    pub ha_node_id: String,
+    pub ha_redis_url: Option<String>,
     pub http_client: reqwest::Client,
     pub auth_attempts_total: Arc<AtomicU64>,
     pub downloads_total: Arc<AtomicU64>,

@@ -312,3 +312,49 @@ pub async fn delete_my_passkey(
     let _ = state.db.delete_passkey(&auth.user.id, &passkey_id).await;
     Json(serde_json::json!({ "ok": true })).into_response()
 }
+
+#[derive(Deserialize)]
+pub struct CreateAdoptionTokenReq {
+    pub tenant_id: Option<String>,
+}
+
+pub async fn create_adoption_token(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    method: Method,
+    Json(req): Json<CreateAdoptionTokenReq>,
+) -> impl IntoResponse {
+    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    let tid = if let Some(t) = req.tenant_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !auth.user.is_global_admin && !auth.accessible_tenant_ids().contains(&t.to_string()) {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+        }
+        t.to_string()
+    } else if let Some(first) = auth.accessible_tenant_ids().into_iter().next() {
+        first
+    } else if let Some(t) = state.db.list_tenants().await.ok().and_then(|v| v.into_iter().next()) {
+        t.id
+    } else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "no_tenant"}))).into_response();
+    };
+    let tok = turnbuckle_crypto::random_token_urlsafe(24);
+    let expires_at = Utc::now() + Duration::minutes(10);
+    state.pending_adoption_tokens.write().await.insert(
+        tok.clone(),
+        crate::state::PendingAdoptionToken {
+            user_id: auth.user.id,
+            tenant_id: tid.clone(),
+            expires_at,
+        },
+    );
+    Json(serde_json::json!({
+        "adoption_token": tok,
+        "tenant_id": tid,
+        "expires_at": expires_at,
+    }))
+    .into_response()
+}

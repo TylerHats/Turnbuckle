@@ -1238,7 +1238,12 @@ pub async fn device_auth_approve(
         .approve_device_auth(&dar.id, &auth.user.id, &tenant.id, &auth.user.auth_source, auth.mfa_verified)
         .await;
 
-    // Immediately compile and push updated PeerMap over live WSS
+    // Immediately compile and push personalized branding + updated PeerMap over live WSS
+    let brand = crate::routes::agent::build_personalized_branding_for_device(&state, &dev).await;
+    state
+        .hub
+        .send_to_device(&dev.id, ControlWsMessage::BrandingUpdate { branding: brand })
+        .await;
     if let Ok(pm) = peermap::compile_peer_map_for_device(&state, &dev.id).await {
         state
             .hub

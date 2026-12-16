@@ -323,6 +323,7 @@ pub struct PosturePolicy {
     pub min_windows_build: Option<u32>,
     pub min_macos_version: Option<String>,
     pub min_linux_kernel: Option<String>,
+    pub min_agent_version: Option<String>,
     pub require_disk_encryption: bool,
     pub require_firewall_enabled: bool,
     pub require_domain_or_mdm_join: bool,
@@ -337,6 +338,7 @@ impl Default for PosturePolicy {
             min_windows_build: None,
             min_macos_version: None,
             min_linux_kernel: None,
+            min_agent_version: None,
             require_disk_encryption: false,
             require_firewall_enabled: false,
             require_domain_or_mdm_join: false,
@@ -367,6 +369,40 @@ pub enum ThemeMode {
     Dark,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TrayCustomLink {
+    pub label: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TrayDesignConfig {
+    pub show_tenant_switcher: bool,
+    pub show_exit_nodes: bool,
+    pub show_telemetry: bool,
+    pub show_portal_link: bool,
+    pub show_admin_link_for_admins: bool,
+    pub custom_links: Vec<TrayCustomLink>,
+    pub header_template: String,
+    pub accent_color: Option<String>,
+}
+
+impl Default for TrayDesignConfig {
+    fn default() -> Self {
+        Self {
+            show_tenant_switcher: true,
+            show_exit_nodes: true,
+            show_telemetry: true,
+            show_portal_link: true,
+            show_admin_link_for_admins: true,
+            custom_links: vec![],
+            header_template: "{app_name} — {status}".to_string(),
+            accent_color: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BrandingConfig {
@@ -380,6 +416,7 @@ pub struct BrandingConfig {
     pub tray_light_url: String,
     pub tray_dark_url: String,
     pub favicon_url: String,
+    pub tray_design: TrayDesignConfig,
     pub revision: u64,
 }
 
@@ -396,6 +433,7 @@ impl Default for BrandingConfig {
             tray_light_url: "/branding/tray-light.png".to_string(),
             tray_dark_url: "/branding/tray-dark.png".to_string(),
             favicon_url: "/branding/favicon.ico".to_string(),
+            tray_design: TrayDesignConfig::default(),
             revision: 1,
         }
     }
@@ -519,7 +557,17 @@ pub enum ControlWsMessage {
     RotateKeyRequired { reason: String },
     RequestPostureRefresh,
     EndpointCandidate { public_addr: String, local_addrs: Vec<String> },
-    ActivityHeartbeat { rx_bytes: u64, tx_bytes: u64, user_active: bool },
+    ActivityHeartbeat {
+        rx_bytes: u64,
+        tx_bytes: u64,
+        user_active: bool,
+        #[serde(default)]
+        wg_handshake_age_secs: Option<u64>,
+        #[serde(default)]
+        transport_mode: Option<String>,
+        #[serde(default)]
+        rtt_ms: Option<u32>,
+    },
     PostureSubmission { report: PostureReport },
     SelectExitNode { exit_node_device_id: Option<Uuid> },
     Ping { ts: i64 },
@@ -606,5 +654,13 @@ pub struct AgentStatusSnapshot {
     pub peer_count: usize,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
+    #[serde(default)]
+    pub transport_mode: Option<String>,
+    #[serde(default)]
+    pub wg_handshake_age_secs: Option<u64>,
+    #[serde(default)]
+    pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub is_admin: bool,
     pub agent_version: String,
 }

@@ -88,13 +88,16 @@ pub async fn get_system_overview(
     if !sign_cfg.api_key.is_empty() {
         sign_cfg.api_key = "••••••••".to_string();
     }
-    let backup_schedule = state
+    let mut backup_schedule = state
         .db
-        .get_setting::<BackupScheduleSettings>("backup_schedule")
+        .get_setting_secret::<BackupScheduleSettings>(&state.vault, "backup_schedule")
         .await
         .ok()
         .flatten()
         .unwrap_or_default();
+    if !backup_schedule.s3_secret_key.is_empty() {
+        backup_schedule.s3_secret_key = "••••••••".to_string();
+    }
     let updater_cfg = state
         .db
         .get_setting::<UpdaterSettings>("updater_settings")
@@ -126,7 +129,12 @@ pub async fn get_system_overview(
         "siem": siem_cfg,
         "security": security_cfg,
         "online_agents": state.hub.online_device_ids.read().await.len(),
-        "wss_relay_peers": state.relay.wss_hub.active_peer_count().await
+        "wss_relay_peers": state.relay.wss_hub.active_peer_count().await,
+        "ha_cluster": {
+            "mode": state.ha_mode,
+            "node_id": state.ha_node_id,
+            "active": state.ha_mode != "standalone"
+        }
     }))
     .into_response()
 }
@@ -781,7 +789,7 @@ pub async fn trigger_manual_backup(
     }
     let sched = state
         .db
-        .get_setting::<BackupScheduleSettings>("backup_schedule")
+        .get_setting_secret::<BackupScheduleSettings>(&state.vault, "backup_schedule")
         .await
         .ok()
         .flatten()
@@ -797,7 +805,7 @@ pub async fn update_backup_schedule(
     connect: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     method: Method,
-    Json(cfg): Json<BackupScheduleSettings>,
+    Json(mut cfg): Json<BackupScheduleSettings>,
 ) -> impl IntoResponse {
     let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
         Ok(a) => a,
@@ -806,8 +814,70 @@ pub async fn update_backup_schedule(
     if !auth.has_system_perm(Permission::SystemBackupsManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
-    let _ = state.db.set_setting("backup_schedule", &cfg).await;
+    if cfg.s3_secret_key.contains('•') {
+        if let Ok(Some(prev)) = state
+            .db
+            .get_setting_secret::<BackupScheduleSettings>(&state.vault, "backup_schedule")
+            .await
+        {
+            cfg.s3_secret_key = prev.s3_secret_key;
+        }
+    }
+    let _ = state
+        .db
+        .set_setting_secret(&state.vault, "backup_schedule", &cfg)
+        .await;
+    if !cfg.s3_secret_key.is_empty() {
+        cfg.s3_secret_key = "••••••••".to_string();
+    }
     Json(cfg).into_response()
+}
+
+pub async fn verify_backup_admin(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    method: Method,
+    AxumPath(filename): AxumPath<String>,
+) -> impl IntoResponse {
+    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if !auth.has_system_perm(Permission::SystemBackupsManage) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    match backup::verify_backup_file(&state, &filename) {
+        Ok(rep) => Json(rep).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": e.to_string()}))).into_response(),
+    }
+}
+
+pub async fn sync_offbox_backup_admin(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    method: Method,
+    AxumPath(filename): AxumPath<String>,
+) -> impl IntoResponse {
+    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if !auth.has_system_perm(Permission::SystemBackupsManage) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    let cfg = state
+        .db
+        .get_setting_secret::<BackupScheduleSettings>(&state.vault, "backup_schedule")
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    match backup::upload_backup_offbox(&state, &cfg, &filename).await {
+        Ok(dest) => Json(serde_json::json!({ "ok": true, "destination": dest })).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "error": e.to_string()}))).into_response(),
+    }
 }
 
 pub async fn download_backup_file(
@@ -895,7 +965,7 @@ pub async fn restore_backup_upload(
     while let Ok(Some(field)) = multipart.next_field().await {
         if field.name() == Some("file") {
             let Ok(bytes) = field.bytes().await else { continue; };
-            return match backup::restore_backup_bytes(&state, &bytes) {
+            return match backup::restore_backup_async(&state, &bytes).await {
                 Ok(m) => Json(serde_json::json!({ "ok": true, "manifest": m })).into_response(),
                 Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
             };

@@ -62,7 +62,70 @@ pub async fn get_network_config(State(state): State<AppState>) -> impl IntoRespo
     }))
 }
 
-pub async fn get_agent_branding(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn build_personalized_branding_for_device(
+    state: &AppState,
+    dev: &DeviceRecord,
+) -> turnbuckle_proto::BrandingConfig {
+    let mut b = state.branding.read().await.clone();
+    let proxy = state.proxy_settings.read().await.clone();
+    let base_url = proxy.public_url.trim_end_matches('/');
+    let tenant_name = state
+        .db
+        .get_tenant(&dev.tenant_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|t| t.name)
+        .unwrap_or_else(|| "Workspace".to_string());
+
+    let mut user_label = String::from("Unassigned");
+    let mut is_admin = false;
+    let mut tenant_count = 0usize;
+
+    if let Some(uid) = dev.owner_user_id.as_deref() {
+        if let Ok(Some(user)) = state.db.get_user_by_id(uid).await {
+            user_label = user.email;
+            let memberships = state.db.list_user_memberships(uid).await.unwrap_or_default();
+            tenant_count = memberships.len();
+            is_admin = user.is_global_admin
+                || memberships
+                    .iter()
+                    .any(|m| m.role_name.to_lowercase().contains("admin"));
+        }
+    }
+
+    if tenant_count <= 1 {
+        b.tray_design.show_tenant_switcher = false;
+    }
+    b.tray_design.header_template = b
+        .tray_design
+        .header_template
+        .replace("{app_name}", &b.app_name)
+        .replace("{tenant}", &tenant_name)
+        .replace("{user}", &user_label);
+    if is_admin && b.tray_design.show_admin_link_for_admins && !base_url.is_empty() {
+        b.tray_design.custom_links.push(turnbuckle_proto::TrayCustomLink {
+            label: format!("Admin Console ({})", b.app_name),
+            url: base_url.to_string(),
+        });
+    }
+    b
+}
+
+pub async fn get_agent_branding(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if let (Some(did), Some(dsec)) = (
+        headers.get("x-device-id").and_then(|v| v.to_str().ok()),
+        headers.get("x-device-secret").and_then(|v| v.to_str().ok()),
+    ) {
+        if let Ok(Some(dev)) = state.db.get_device(did).await {
+            if turnbuckle_crypto::constant_time_eq_hex(
+                &dev.device_secret_hash,
+                &sha256_hex(dsec.as_bytes()),
+            ) {
+                return Json(build_personalized_branding_for_device(&state, &dev).await);
+            }
+        }
+    }
     let b = state.branding.read().await.clone();
     Json(b)
 }
@@ -75,6 +138,8 @@ pub struct EnrollReq {
     pub agent_version: Option<String>,
     pub wg_public_key: String,
     pub enrollment_token: Option<String>,
+    #[serde(default)]
+    pub adoption_token: Option<String>,
     pub advertised_routes: Option<Vec<String>>,
     pub is_exit_node: Option<bool>,
 }
@@ -194,6 +259,11 @@ pub async fn enroll_device(
             last_endpoint: None,
             posture_json: None,
             posture_ok: true,
+            last_rx_bytes: 0,
+            last_tx_bytes: 0,
+            last_handshake_age_secs: None,
+            transport_mode: None,
+            last_rtt_ms: None,
             key_rotated_at: Some(Utc::now()),
             created_at: Utc::now(),
         };
@@ -271,7 +341,121 @@ pub async fn enroll_device(
         .into_response();
     }
 
-    // Generic enrollment (no tenant token): attach to first tenant in FloatingUnassigned until user logs in via browser!
+    // Check adoption_token or SecuritySettings.allow_tokenless_enrollment
+    let adopted = if let Some(ad_tok) = req
+        .adoption_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut map = state.pending_adoption_tokens.write().await;
+        map.remove(ad_tok).filter(|entry| entry.expires_at > Utc::now())
+    } else {
+        None
+    };
+
+    if let Some(adopt) = adopted {
+        let Ok(Some(tenant)) = state.db.get_tenant(&adopt.tenant_id).await else {
+            return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "tenant_not_found" }))).into_response();
+        };
+        let overlay_ip = match state.db.allocate_device_ip(&tenant.id, &tenant.overlay_cidr).await {
+            Ok(ip) => ip,
+            Err(e) => return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
+        };
+        let dev_state = if tenant.session_policy.require_admin_device_approval {
+            DeviceState::PendingApproval
+        } else {
+            DeviceState::Active
+        };
+        let dev = DeviceRecord {
+            id: dev_id.clone(),
+            tenant_id: tenant.id.clone(),
+            owner_user_id: Some(adopt.user_id.clone()),
+            name: clean_device_name(&req.name),
+            os: req.os.trim().to_lowercase(),
+            arch: req.arch.trim().to_lowercase(),
+            agent_version: req.agent_version.unwrap_or_else(|| state.version.clone()),
+            wg_public_key: req.wg_public_key.trim().to_string(),
+            overlay_ip: overlay_ip.clone(),
+            state: dev_state,
+            device_secret_hash,
+            is_escape_endpoint: false,
+            escape_priority: 100,
+            advertised_routes: vec![],
+            is_exit_node: false,
+            exit_priority: 100,
+            selected_exit_node_id: None,
+            tags: vec![],
+            last_seen_at: Some(Utc::now()),
+            last_activity_at: Some(Utc::now()),
+            last_endpoint: None,
+            posture_json: None,
+            posture_ok: true,
+            last_rx_bytes: 0,
+            last_tx_bytes: 0,
+            last_handshake_age_secs: None,
+            transport_mode: None,
+            last_rtt_ms: None,
+            key_rotated_at: Some(Utc::now()),
+            created_at: Utc::now(),
+        };
+        if let Err(e) = state.db.create_device(&dev).await {
+            return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
+        }
+        if dev.state == DeviceState::Active {
+            let now = Utc::now();
+            let idle_exp = match tenant.session_policy.mode {
+                SessionAuthMode::RollingWindow => Some(now + Duration::seconds(tenant.session_policy.idle_timeout_secs as i64)),
+                _ => None,
+            };
+            let hard_exp = match tenant.session_policy.mode {
+                SessionAuthMode::AlwaysOn => None,
+                _ => tenant.session_policy.max_lifetime_secs.map(|s| now + Duration::seconds(s as i64)),
+            };
+            let _ = state.db.upsert_vpn_session(&VpnSessionRecord {
+                id: Uuid::new_v4().to_string(),
+                device_id: dev.id.clone(),
+                user_id: adopt.user_id.clone(),
+                tenant_id: tenant.id.clone(),
+                auth_method: "adoption_token".to_string(),
+                mfa_verified: false,
+                started_at: now,
+                last_activity_at: now,
+                idle_expires_at: idle_exp,
+                hard_expires_at: hard_exp,
+                warned_at: None,
+                revoked_at: None,
+            }).await;
+        }
+        return Json(serde_json::json!({
+            "device_id": dev.id,
+            "device_secret": device_secret,
+            "tenant_id": tenant.id,
+            "overlay_ip": overlay_ip,
+            "state": dev.state
+        })).into_response();
+    }
+
+    let allow_tokenless = state
+        .db
+        .get_setting_secret::<crate::state::SecuritySettings>(&state.vault, "security_settings")
+        .await
+        .ok()
+        .flatten()
+        .map(|s| s.allow_tokenless_enrollment)
+        .unwrap_or(false);
+    if !allow_tokenless {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "error": "enrollment_token_required",
+                "message": "Provide a pre-keyed enrollment_token or signed adoption_token."
+            })),
+        )
+            .into_response();
+    }
+
+    // Opt-in generic tokenless enrollment: attach to first tenant in FloatingUnassigned until user logs in!
     let tenants = state.db.list_tenants().await.unwrap_or_default();
     let Some(first_tenant) = tenants.into_iter().next() else {
         return (
@@ -321,6 +505,11 @@ pub async fn enroll_device(
         last_endpoint: None,
         posture_json: None,
         posture_ok: true,
+        last_rx_bytes: 0,
+        last_tx_bytes: 0,
+        last_handshake_age_secs: None,
+        transport_mode: None,
+        last_rtt_ms: None,
         key_rotated_at: Some(Utc::now()),
         created_at: Utc::now(),
     };
@@ -391,8 +580,12 @@ async fn handle_agent_ws(state: AppState, device_id: String, socket: WebSocket) 
     state.hub.agent_senders.write().await.insert(device_id.clone(), tx.clone());
     state.hub.online_device_ids.write().await.insert(device_id.clone());
 
-    // Push initial branding, network port config, and peer map
-    let brand = state.branding.read().await.clone();
+    // Push initial personalized branding, network port config, and peer map
+    let brand = if let Ok(Some(dev)) = state.db.get_device(&device_id).await {
+        build_personalized_branding_for_device(&state, &dev).await
+    } else {
+        state.branding.read().await.clone()
+    };
     let _ = tx.try_send(ControlWsMessage::BrandingUpdate { branding: brand });
     let net_cfg = state.relay.get_config().await;
     let _ = tx.try_send(ControlWsMessage::NetworkConfigUpdate { network: net_cfg });
@@ -419,9 +612,12 @@ async fn handle_agent_ws(state: AppState, device_id: String, socket: WebSocket) 
         };
         match msg {
             ControlWsMessage::ActivityHeartbeat {
-                rx_bytes: _,
-                tx_bytes: _,
+                rx_bytes,
+                tx_bytes,
                 user_active,
+                wg_handshake_age_secs,
+                transport_mode,
+                rtt_ms,
             } => {
                 if let Ok(Some(mut dev)) = state.db.get_device(&device_id).await {
                     let now = Utc::now();
@@ -430,6 +626,17 @@ async fn handle_agent_ws(state: AppState, device_id: String, socket: WebSocket) 
                         dev.last_activity_at = Some(now);
                     }
                     let _ = state.db.update_device(&dev).await;
+                    let _ = state
+                        .db
+                        .update_device_telemetry(
+                            &device_id,
+                            rx_bytes as i64,
+                            tx_bytes as i64,
+                            wg_handshake_age_secs.map(|v| v as i64),
+                            transport_mode.as_deref(),
+                            rtt_ms.map(|v| v as i64),
+                        )
+                        .await;
 
                     if user_active {
                         if let (Ok(Some(tenant)), Ok(Some(sess))) = (
@@ -467,7 +674,7 @@ async fn handle_agent_ws(state: AppState, device_id: String, socket: WebSocket) 
                 if let Ok(Some(mut dev)) = state.db.get_device(&device_id).await {
                     let val = serde_json::to_value(&report).ok();
                     if let Ok(Some(tenant)) = state.db.get_tenant(&dev.tenant_id).await {
-                        let (ok, _) = peermap::evaluate_posture(&tenant.posture_policy, val.as_ref());
+                        let (ok, _) = peermap::evaluate_posture(&tenant.posture_policy, val.as_ref(), &dev.agent_version);
                         dev.posture_ok = ok;
                     }
                     dev.posture_json = val;
@@ -591,6 +798,11 @@ pub async fn switch_device_tenant(
     let _ = state.db.update_device(&dev).await;
 
     peermap::push_tenant_peer_maps(&state, &old_tenant).await;
+    let personalized = build_personalized_branding_for_device(&state, &dev).await;
+    state
+        .hub
+        .send_to_device(&dev.id, ControlWsMessage::BrandingUpdate { branding: personalized })
+        .await;
     if let Ok(pm) = peermap::compile_peer_map_for_device(&state, &dev.id).await {
         state
             .hub

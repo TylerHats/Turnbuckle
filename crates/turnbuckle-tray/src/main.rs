@@ -7,7 +7,7 @@ mod ipc_client;
 
 use clap::Parser;
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::sync::Arc;
 use std::sync::Mutex;
 use tracing::info;
@@ -77,6 +77,95 @@ fn format_status_label(s: &AgentStatusSnapshot) -> String {
     }
 }
 
+fn format_header_label(s: &AgentStatusSnapshot) -> String {
+    let status = format_status_label(s);
+    let tmpl = s.branding.tray_design.header_template.trim();
+    if tmpl.is_empty() || !tmpl.contains('{') {
+        if !tmpl.is_empty() {
+            return format!("{tmpl} · {status}");
+        }
+        return format!("{} — {status}", s.branding.app_name);
+    }
+    let tenant = s
+        .active_tenant
+        .as_ref()
+        .map(|t| t.tenant_name.as_str())
+        .unwrap_or("Workspace");
+    let user = s.user_email.as_deref().unwrap_or("User");
+    tmpl.replace("{app_name}", &s.branding.app_name)
+        .replace("{status}", &status)
+        .replace("{tenant}", tenant)
+        .replace("{user}", user)
+}
+
+fn format_bytes_short(b: u64) -> String {
+    if b >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", b as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if b >= 1024 * 1024 {
+        format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
+    } else if b >= 1024 {
+        format!("{:.0} KB", b as f64 / 1024.0)
+    } else {
+        format!("{b} B")
+    }
+}
+
+fn format_telemetry_line(s: &AgentStatusSnapshot) -> Option<String> {
+    if !s.branding.tray_design.show_telemetry {
+        return None;
+    }
+    let mode = match s.transport_mode.as_deref() {
+        Some("direct_p2p") => "Direct P2P",
+        Some("turn_relay") => "TURN Relay",
+        Some("wss_relay") => "HTTPS/WSS Relay",
+        _ if s.tunnel_up => "WireGuard",
+        _ => return None,
+    };
+    let mut line = format!(
+        "{mode} · ↓{} ↑{}",
+        format_bytes_short(s.rx_bytes),
+        format_bytes_short(s.tx_bytes)
+    );
+    if let Some(age) = s.wg_handshake_age_secs {
+        line.push_str(&format!(" · HS {age}s"));
+    }
+    Some(line)
+}
+
+fn session_notice_for_snapshot(s: &AgentStatusSnapshot) -> Option<String> {
+    if let Some(w) = &s.session_warning {
+        return Some(w.clone());
+    }
+    match s.device_state {
+        DeviceState::PausedReauth => Some("VPN session expired. Sign in to reconnect.".to_string()),
+        DeviceState::PausedPosture => Some("Device compliance check required before reconnecting.".to_string()),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn send_os_notification(app_name: &str, title: &str, body: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args([format!("{app_name}: {title}").as_str(), body])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+        let script = format!(
+            "display notification \"{}\" with title \"{}: {}\"",
+            esc(body),
+            esc(app_name),
+            esc(title)
+        );
+        let _ = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .spawn();
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_tray {
     use super::*;
@@ -118,12 +207,20 @@ mod linux_tray {
             let mut items: Vec<MenuItem<Self>> = Vec::new();
 
             if let Some(s) = snap {
-                let status_label = format_status_label(&s);
+                let status_label = format_header_label(&s);
                 items.push(StandardItem {
                     label: status_label,
                     enabled: false,
                     ..Default::default()
                 }.into());
+
+                if let Some(tele) = format_telemetry_line(&s) {
+                    items.push(StandardItem {
+                        label: tele,
+                        enabled: false,
+                        ..Default::default()
+                    }.into());
+                }
 
                 if let Some(reason) = s.dns_bypassed_reason {
                     items.push(StandardItem {
@@ -170,7 +267,7 @@ mod linux_tray {
                     ..Default::default()
                 }.into());
 
-                if !s.available_tenants.is_empty() {
+                if s.branding.tray_design.show_tenant_switcher && !s.available_tenants.is_empty() {
                     let sub = s
                         .available_tenants
                         .iter()
@@ -195,7 +292,7 @@ mod linux_tray {
                     }.into());
                 }
 
-                if !s.available_exit_nodes.is_empty() {
+                if s.branding.tray_design.show_exit_nodes && !s.available_exit_nodes.is_empty() {
                     let mut sub: Vec<MenuItem<Self>> = vec![StandardItem {
                         label: if s.selected_exit_node_id.is_none() { "● None (Direct Internet)".to_string() } else { "None (Direct Internet)".to_string() },
                         activate: Box::new(|this: &mut Self| {
@@ -227,12 +324,22 @@ mod linux_tray {
                     }.into());
                 }
 
-                let portal_url = s.server_url.clone();
-                items.push(StandardItem {
-                    label: format!("Open {} Portal", s.branding.app_name),
-                    activate: Box::new(move |_| open_url_in_browser(&portal_url)),
-                    ..Default::default()
-                }.into());
+                if s.branding.tray_design.show_portal_link && !s.server_url.is_empty() {
+                    let portal_url = s.server_url.clone();
+                    items.push(StandardItem {
+                        label: format!("Open {} Portal", s.branding.app_name),
+                        activate: Box::new(move |_| open_url_in_browser(&portal_url)),
+                        ..Default::default()
+                    }.into());
+                }
+                for link in &s.branding.tray_design.custom_links {
+                    let link_url = link.url.clone();
+                    items.push(StandardItem {
+                        label: link.label.clone(),
+                        activate: Box::new(move |_| open_url_in_browser(&link_url)),
+                        ..Default::default()
+                    }.into());
+                }
             } else {
                 items.push(StandardItem {
                     label: "Connecting to VPN service...".to_string(),
@@ -264,10 +371,18 @@ mod linux_tray {
                 return;
             };
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
+            let mut last_notice: Option<String> = None;
             loop {
                 tick.tick().await;
                 if let Ok(resp) = send_ipc(&state_dir, AgentIpcRequest::GetStatus).await {
                     if let Some(snap) = resp.snapshot {
+                        let notice = session_notice_for_snapshot(&snap);
+                        if let Some(ref msg) = notice {
+                            if last_notice.as_deref() != Some(msg.as_str()) {
+                                send_os_notification(&snap.branding.app_name, "Session Notice", msg);
+                            }
+                        }
+                        last_notice = notice;
                         *latest.lock().unwrap() = Some(snap);
                         let _ = handle.update(|_| {}).await;
                     }
@@ -290,8 +405,8 @@ mod windows_tray {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
     use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
+        NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -312,6 +427,7 @@ mod windows_tray {
     const CMD_TENANT_BASE: usize = 2000;
     const CMD_EXIT_NONE: usize = 3000;
     const CMD_EXIT_BASE: usize = 3001;
+    const CMD_LINK_BASE: usize = 4000;
 
     struct WinTrayState {
         state_dir: PathBuf,
@@ -319,7 +435,9 @@ mod windows_tray {
         latest: Mutex<Option<AgentStatusSnapshot>>,
         tenant_cmds: Mutex<Vec<uuid::Uuid>>,
         exit_cmds: Mutex<Vec<uuid::Uuid>>,
+        link_cmds: Mutex<Vec<String>>,
         active_hicon: Mutex<Option<isize>>,
+        pending_notice: Mutex<Option<(String, String)>>,
     }
 
     static TRAY_STATE: OnceLock<WinTrayState> = OnceLock::new();
@@ -444,9 +562,9 @@ mod windows_tray {
 
     fn build_tooltip(snap: Option<&AgentStatusSnapshot>) -> String {
         let Some(s) = snap else {
-            return "Turnbuckle (Waiting for Agent)".to_string();
+            return "VPN Client — Connecting...".to_string();
         };
-        format!("{} — {}", s.branding.app_name, format_status_label(s))
+        format_header_label(s)
     }
 
     unsafe fn refresh_tray_icon(hwnd: HWND) {
@@ -471,6 +589,16 @@ mod windows_tray {
         let tip_w = to_wide(&tip);
         let copy_len = tip_w.len().min(nid.szTip.len());
         nid.szTip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
+        if let Some((title, body)) = st.pending_notice.lock().unwrap().take() {
+            nid.uFlags |= NIF_INFO;
+            nid.dwInfoFlags = NIIF_INFO;
+            let title_w = to_wide(&title);
+            let body_w = to_wide(&body);
+            let tlen = title_w.len().min(nid.szInfoTitle.len());
+            let blen = body_w.len().min(nid.szInfo.len());
+            nid.szInfoTitle[..tlen].copy_from_slice(&title_w[..tlen]);
+            nid.szInfo[..blen].copy_from_slice(&body_w[..blen]);
+        }
         Shell_NotifyIconW(NIM_MODIFY, &nid);
 
         let mut guard = st.active_hicon.lock().unwrap();
@@ -489,8 +617,13 @@ mod windows_tray {
         let menu = CreatePopupMenu();
 
         if let Some(s) = snap {
-            let hdr = to_wide(&build_tooltip(Some(&s)));
+            let hdr = to_wide(&format_header_label(&s));
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, hdr.as_ptr());
+
+            if let Some(tele) = format_telemetry_line(&s) {
+                let tele_w = to_wide(&tele);
+                AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, tele_w.as_ptr());
+            }
 
             if let Some(reason) = s.dns_bypassed_reason.as_deref() {
                 let dns_lbl = to_wide(&format!("DNS Bypassed: {reason}"));
@@ -509,7 +642,7 @@ mod windows_tray {
             let l_lbl = to_wide("Sign In / Re-Authenticate");
             AppendMenuW(menu, MF_STRING, CMD_LOGIN, l_lbl.as_ptr());
 
-            if !s.available_tenants.is_empty() {
+            if s.branding.tray_design.show_tenant_switcher && !s.available_tenants.is_empty() {
                 let sub = CreatePopupMenu();
                 let mut tids = Vec::with_capacity(s.available_tenants.len());
                 for (idx, t) in s.available_tenants.iter().enumerate() {
@@ -526,7 +659,7 @@ mod windows_tray {
                 AppendMenuW(menu, MF_POPUP, sub as usize, st_lbl.as_ptr());
             }
 
-            if !s.available_exit_nodes.is_empty() {
+            if s.branding.tray_design.show_exit_nodes && !s.available_exit_nodes.is_empty() {
                 let sub = CreatePopupMenu();
                 let none_lbl = to_wide(if s.selected_exit_node_id.is_none() {
                     "● None (Direct Internet)"
@@ -549,8 +682,17 @@ mod windows_tray {
                 AppendMenuW(menu, MF_POPUP, sub as usize, ex_lbl.as_ptr());
             }
 
-            let p_lbl = to_wide(&format!("Open {} Portal", s.branding.app_name));
-            AppendMenuW(menu, MF_STRING, CMD_PORTAL, p_lbl.as_ptr());
+            if s.branding.tray_design.show_portal_link && !s.server_url.is_empty() {
+                let p_lbl = to_wide(&format!("Open {} Portal", s.branding.app_name));
+                AppendMenuW(menu, MF_STRING, CMD_PORTAL, p_lbl.as_ptr());
+            }
+            let mut lurls = Vec::with_capacity(s.branding.tray_design.custom_links.len());
+            for (idx, lnk) in s.branding.tray_design.custom_links.iter().enumerate() {
+                lurls.push(lnk.url.clone());
+                let w = to_wide(&lnk.label);
+                AppendMenuW(menu, MF_STRING, CMD_LINK_BASE + idx, w.as_ptr());
+            }
+            *st.link_cmds.lock().unwrap() = lurls;
         } else {
             let w_lbl = to_wide("Connecting to VPN service...");
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w_lbl.as_ptr());
@@ -636,12 +778,18 @@ mod windows_tray {
                                 });
                             }
                         }
-                        c if c >= CMD_EXIT_BASE => {
+                        c if c >= CMD_EXIT_BASE && c < CMD_LINK_BASE => {
                             let idx = c - CMD_EXIT_BASE;
                             if let Some(&eid) = st.exit_cmds.lock().unwrap().get(idx) {
                                 st.rt.spawn(async move {
                                     let _ = send_ipc(&sd, AgentIpcRequest::SelectExitNode { device_id: Some(eid) }).await;
                                 });
+                            }
+                        }
+                        c if c >= CMD_LINK_BASE => {
+                            let idx = c - CMD_LINK_BASE;
+                            if let Some(url) = st.link_cmds.lock().unwrap().get(idx).cloned() {
+                                open_url_in_browser(&url);
                             }
                         }
                         _ => {}
@@ -669,7 +817,9 @@ mod windows_tray {
             latest: Mutex::new(initial_snap.clone()),
             tenant_cmds: Mutex::new(Vec::new()),
             exit_cmds: Mutex::new(Vec::new()),
+            link_cmds: Mutex::new(Vec::new()),
             active_hicon: Mutex::new(None),
+            pending_notice: Mutex::new(None),
         });
 
         let st = TRAY_STATE.get().expect("tray state");
@@ -735,6 +885,7 @@ mod windows_tray {
             let hwnd_raw = hwnd as isize;
             rt.spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
+                let mut last_notice: Option<String> = None;
                 loop {
                     tick.tick().await;
                     let Some(st) = TRAY_STATE.get() else {
@@ -742,6 +893,16 @@ mod windows_tray {
                     };
                     if let Ok(resp) = send_ipc(&st.state_dir, AgentIpcRequest::GetStatus).await {
                         if let Some(snap) = resp.snapshot {
+                            let notice = session_notice_for_snapshot(&snap);
+                            if let Some(ref msg) = notice {
+                                if last_notice.as_deref() != Some(msg.as_str()) {
+                                    *st.pending_notice.lock().unwrap() = Some((
+                                        format!("{} Session Notice", snap.branding.app_name),
+                                        msg.clone(),
+                                    ));
+                                }
+                            }
+                            last_notice = notice;
                             *st.latest.lock().unwrap() = Some(snap);
                             PostMessageW(hwnd_raw as HWND, WM_STATUS_REFRESH, 0, 0);
                         }
@@ -763,9 +924,11 @@ mod windows_tray {
 mod macos_tray {
     use super::*;
     use objc2::rc::Retained;
-    use objc2::{define_class, msg_send, sel, AnyThread, DefinedClass};
+    use objc2::runtime::AnyObject;
+    use objc2::{define_class, msg_send, sel, DefinedClass};
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem, NSStatusBar,
+        NSStatusItem,
     };
     use objc2_foundation::{MainThreadMarker, NSData, NSObject, NSObjectProtocol, NSSize, NSString};
     use std::cell::RefCell;
@@ -785,6 +948,9 @@ mod macos_tray {
         actions: RefCell<Vec<TrayAction>>,
         state_dir: PathBuf,
         rt_handle: tokio::runtime::Handle,
+        latest: Arc<Mutex<Option<AgentStatusSnapshot>>>,
+        status_item: Retained<NSStatusItem>,
+        last_signature: RefCell<String>,
     }
 
     define_class!(
@@ -833,22 +999,156 @@ mod macos_tray {
                     TrayAction::Quit => std::process::exit(0),
                 }
             }
+
+            #[unsafe(method(onRefresh:))]
+            fn on_refresh(&self, _timer: &AnyObject) {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    return;
+                };
+                self.rebuild_ui(mtm, false);
+            }
         }
     );
 
     impl TrayMenuHandler {
         fn new(
             mtm: MainThreadMarker,
-            actions: Vec<TrayAction>,
             state_dir: PathBuf,
             rt_handle: tokio::runtime::Handle,
+            latest: Arc<Mutex<Option<AgentStatusSnapshot>>>,
+            status_item: Retained<NSStatusItem>,
         ) -> Retained<Self> {
             let this = mtm.alloc::<Self>().set_ivars(HandlerIvars {
-                actions: RefCell::new(actions),
+                actions: RefCell::new(Vec::new()),
                 state_dir,
                 rt_handle,
+                latest,
+                status_item,
+                last_signature: RefCell::new(String::new()),
             });
             unsafe { msg_send![super(this), init] }
+        }
+
+        fn rebuild_ui(&self, mtm: MainThreadMarker, force: bool) {
+            let snap = self.ivars().latest.lock().unwrap().clone();
+            let sig = snap
+                .as_ref()
+                .map(|s| {
+                    format!(
+                        "{:?}:{}:{}:{}:{}:{}:{}:{}",
+                        s.device_state,
+                        s.tunnel_up,
+                        s.branding.revision,
+                        s.rx_bytes,
+                        s.tx_bytes,
+                        s.peer_count,
+                        s.available_tenants.len(),
+                        s.available_exit_nodes.len(),
+                    )
+                })
+                .unwrap_or_else(|| "none".to_string());
+            if !force && *self.ivars().last_signature.borrow() == sig {
+                return;
+            }
+            *self.ivars().last_signature.borrow_mut() = sig;
+
+            let brand_name = snap
+                .as_ref()
+                .map(|s| s.branding.app_name.clone())
+                .unwrap_or_else(|| "Turnbuckle".to_string());
+            let tooltip = snap
+                .as_ref()
+                .map(format_header_label)
+                .unwrap_or_else(|| "VPN Client — Connecting...".to_string());
+
+            if let Some(btn) = self.ivars().status_item.button(mtm) {
+                let fname = match snap.as_ref().map(|s| s.branding.theme_mode) {
+                    Some(ThemeMode::Dark) => "tray-dark.png",
+                    _ => "tray-light.png",
+                };
+                let custom_path = self.ivars().state_dir.join("branding").join(fname);
+                let png_bytes = std::fs::read(&custom_path).unwrap_or_else(|_| DEFAULT_TRAY_LIGHT_PNG.to_vec());
+                let data = NSData::with_bytes(&png_bytes);
+                if let Some(img) = NSImage::initWithData(mtm.alloc(), &data) {
+                    img.setSize(NSSize::new(18.0, 18.0));
+                    img.setTemplate(true);
+                    btn.setImage(Some(&img));
+                } else {
+                    btn.setTitle(&NSString::from_str(&brand_name));
+                }
+                btn.setToolTip(Some(&NSString::from_str(&tooltip)));
+            }
+
+            let mut actions = Vec::new();
+            let menu = NSMenu::new(mtm);
+
+            let status_lbl = snap
+                .as_ref()
+                .map(format_header_label)
+                .unwrap_or_else(|| "Connecting to VPN service...".to_string());
+            menu.addItem(&make_item(mtm, &status_lbl, false, None, &mut actions, None));
+
+            if let Some(ref s) = snap {
+                if let Some(tele) = format_telemetry_line(s) {
+                    menu.addItem(&make_item(mtm, &tele, false, None, &mut actions, None));
+                }
+                if let Some(reason) = s.dns_bypassed_reason.as_deref() {
+                    menu.addItem(&make_item(
+                        mtm,
+                        &format!("DNS Bypassed: {reason}"),
+                        false,
+                        None,
+                        &mut actions,
+                        None,
+                    ));
+                }
+            }
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+
+            if snap.as_ref().map(|s| s.tunnel_up).unwrap_or(false) {
+                menu.addItem(&make_item(mtm, "Disconnect", true, Some(self), &mut actions, Some(TrayAction::Disconnect)));
+            } else {
+                menu.addItem(&make_item(mtm, "Connect", true, Some(self), &mut actions, Some(TrayAction::Connect)));
+            }
+            menu.addItem(&make_item(mtm, "Sign In / Re-Authenticate", true, Some(self), &mut actions, Some(TrayAction::StartLogin)));
+
+            if let Some(ref s) = snap {
+                if s.branding.tray_design.show_tenant_switcher && !s.available_tenants.is_empty() {
+                    let parent = make_item(mtm, "Switch Tenant", true, None, &mut actions, None);
+                    let sub = NSMenu::new(mtm);
+                    for t in &s.available_tenants {
+                        let lbl = if t.active { format!("● {}", t.tenant_name) } else { t.tenant_name.clone() };
+                        sub.addItem(&make_item(mtm, &lbl, true, Some(self), &mut actions, Some(TrayAction::SwitchTenant(t.tenant_id))));
+                    }
+                    parent.setSubmenu(Some(&sub));
+                    menu.addItem(&parent);
+                }
+                if s.branding.tray_design.show_exit_nodes && !s.available_exit_nodes.is_empty() {
+                    let parent = make_item(mtm, "Exit Node (Internet Redirect)", true, None, &mut actions, None);
+                    let sub = NSMenu::new(mtm);
+                    let none_lbl = if s.selected_exit_node_id.is_none() { "● None (Direct Internet)" } else { "None (Direct Internet)" };
+                    sub.addItem(&make_item(mtm, none_lbl, true, Some(self), &mut actions, Some(TrayAction::SelectExitNode(None))));
+                    for ex in &s.available_exit_nodes {
+                        let lbl = if s.selected_exit_node_id == Some(ex.device_id) { format!("● {}", ex.name) } else { ex.name.clone() };
+                        sub.addItem(&make_item(mtm, &lbl, true, Some(self), &mut actions, Some(TrayAction::SelectExitNode(Some(ex.device_id)))));
+                    }
+                    parent.setSubmenu(Some(&sub));
+                    menu.addItem(&parent);
+                }
+                if s.branding.tray_design.show_portal_link && !s.server_url.is_empty() {
+                    let portal_lbl = format!("Open {brand_name} Portal");
+                    menu.addItem(&make_item(mtm, &portal_lbl, true, Some(self), &mut actions, Some(TrayAction::OpenPortal(s.server_url.clone()))));
+                }
+                for lnk in &s.branding.tray_design.custom_links {
+                    menu.addItem(&make_item(mtm, &lnk.label, true, Some(self), &mut actions, Some(TrayAction::OpenPortal(lnk.url.clone()))));
+                }
+            }
+
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            menu.addItem(&make_item(mtm, "Quit Tray", true, Some(self), &mut actions, Some(TrayAction::Quit)));
+
+            *self.ivars().actions.borrow_mut() = actions;
+            self.ivars().status_item.setMenu(Some(&menu));
         }
     }
 
@@ -888,86 +1188,57 @@ mod macos_tray {
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
-        let snap = rt
+        let initial_snap = rt
             .block_on(send_ipc(&state_dir, AgentIpcRequest::GetStatus))
             .ok()
             .and_then(|r| r.snapshot);
-
-        let brand_name = snap
-            .as_ref()
-            .map(|s| s.branding.app_name.clone())
-            .unwrap_or_else(|| "Turnbuckle".to_string());
-        let tooltip = snap
-            .as_ref()
-            .map(|s| format!("{} — {}", s.branding.app_name, format_status_label(s)))
-            .unwrap_or_else(|| "VPN Client — Connecting...".to_string());
+        let latest = Arc::new(Mutex::new(initial_snap));
 
         let status_bar = NSStatusBar::systemStatusBar();
         let status_item = status_bar.statusItemWithLength(-1.0); // NSVariableStatusItemLength
-        if let Some(btn) = status_item.button(mtm) {
-            let custom_path = state_dir.join("branding").join("tray-light.png");
-            let png_bytes = std::fs::read(&custom_path).unwrap_or_else(|_| DEFAULT_TRAY_LIGHT_PNG.to_vec());
-            let data = NSData::with_bytes(&png_bytes);
-            if let Some(img) = NSImage::initWithData(mtm.alloc(), &data) {
-                img.setSize(NSSize::new(18.0, 18.0));
-                img.setTemplate(true);
-                btn.setImage(Some(&img));
-            } else {
-                btn.setTitle(&NSString::from_str(&brand_name));
-            }
-            btn.setToolTip(Some(&NSString::from_str(&tooltip)));
-        }
+        let handler = TrayMenuHandler::new(
+            mtm,
+            state_dir.clone(),
+            rt.handle().clone(),
+            latest.clone(),
+            status_item,
+        );
+        handler.rebuild_ui(mtm, true);
 
-        let handler = TrayMenuHandler::new(mtm, Vec::new(), state_dir.clone(), rt.handle().clone());
-        let mut actions = Vec::new();
-        let menu = NSMenu::new(mtm);
-
-        let status_lbl = snap
-            .as_ref()
-            .map(|s| format!("{}: {}", s.branding.app_name, format_status_label(s)))
-            .unwrap_or_else(|| "Connecting to VPN service...".to_string());
-        menu.addItem(&make_item(mtm, &status_lbl, false, None, &mut actions, None));
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-
-        if snap.as_ref().map(|s| s.tunnel_up).unwrap_or(false) {
-            menu.addItem(&make_item(mtm, "Disconnect", true, Some(&handler), &mut actions, Some(TrayAction::Disconnect)));
-        } else {
-            menu.addItem(&make_item(mtm, "Connect", true, Some(&handler), &mut actions, Some(TrayAction::Connect)));
-        }
-        menu.addItem(&make_item(mtm, "Sign In / Re-Authenticate", true, Some(&handler), &mut actions, Some(TrayAction::StartLogin)));
-
-        if let Some(ref s) = snap {
-            if !s.available_tenants.is_empty() {
-                let parent = make_item(mtm, "Switch Tenant", true, None, &mut actions, None);
-                let sub = NSMenu::new(mtm);
-                for t in &s.available_tenants {
-                    let lbl = if t.active { format!("● {}", t.tenant_name) } else { t.tenant_name.clone() };
-                    sub.addItem(&make_item(mtm, &lbl, true, Some(&handler), &mut actions, Some(TrayAction::SwitchTenant(t.tenant_id))));
+        let poll_dir = state_dir.clone();
+        let poll_latest = latest.clone();
+        rt.spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(3));
+            let mut last_notice: Option<String> = None;
+            loop {
+                tick.tick().await;
+                if let Ok(resp) = send_ipc(&poll_dir, AgentIpcRequest::GetStatus).await {
+                    if let Some(snap) = resp.snapshot {
+                        let notice = session_notice_for_snapshot(&snap);
+                        if let Some(ref msg) = notice {
+                            if last_notice.as_deref() != Some(msg.as_str()) {
+                                send_os_notification(&snap.branding.app_name, "Session Notice", msg);
+                            }
+                        }
+                        last_notice = notice;
+                        *poll_latest.lock().unwrap() = Some(snap);
+                    }
                 }
-                parent.setSubmenu(Some(&sub));
-                menu.addItem(&parent);
             }
-            if !s.available_exit_nodes.is_empty() {
-                let parent = make_item(mtm, "Exit Node (Internet Redirect)", true, None, &mut actions, None);
-                let sub = NSMenu::new(mtm);
-                let none_lbl = if s.selected_exit_node_id.is_none() { "● None (Direct Internet)" } else { "None (Direct Internet)" };
-                sub.addItem(&make_item(mtm, none_lbl, true, Some(&handler), &mut actions, Some(TrayAction::SelectExitNode(None))));
-                for ex in &s.available_exit_nodes {
-                    let lbl = if s.selected_exit_node_id == Some(ex.device_id) { format!("● {}", ex.name) } else { ex.name.clone() };
-                    sub.addItem(&make_item(mtm, &lbl, true, Some(&handler), &mut actions, Some(TrayAction::SelectExitNode(Some(ex.device_id)))));
-                }
-                parent.setSubmenu(Some(&sub));
-                menu.addItem(&parent);
-            }
-            let portal_lbl = format!("Open {brand_name} Portal");
-            menu.addItem(&make_item(mtm, &portal_lbl, true, Some(&handler), &mut actions, Some(TrayAction::OpenPortal(s.server_url.clone()))));
+        });
+
+        unsafe {
+            let timer_cls = objc2::class!(NSTimer);
+            let _timer: Retained<AnyObject> = msg_send![
+                timer_cls,
+                scheduledTimerWithTimeInterval: 3.0_f64,
+                target: &*handler,
+                selector: sel!(onRefresh:),
+                userInfo: std::ptr::null::<AnyObject>(),
+                repeats: true
+            ];
+            let _ = _timer;
         }
-
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-        menu.addItem(&make_item(mtm, "Quit Tray", true, Some(&handler), &mut actions, Some(TrayAction::Quit)));
-
-        *handler.ivars().actions.borrow_mut() = actions;
-        status_item.setMenu(Some(&menu));
         app.run();
     }
 }
