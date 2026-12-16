@@ -77,7 +77,8 @@ fn format_webhook_payload(fmt: &str, r: &AuditLogRecord) -> String {
     match fmt {
         "cef" => {
             let cef = format!(
-                "CEF:0|Turnbuckle|ControlPlane|0.1.0|{}|{}|5|src={} suser={} cs1={}",
+                "CEF:0|Turnbuckle|ControlPlane|{}|{}|{}|5|src={} suser={} cs1={}",
+                env!("CARGO_PKG_VERSION"),
                 r.action,
                 r.target_type,
                 r.ip,

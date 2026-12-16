@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-APP_VERSION="${1:-0.1.0}"
+APP_VERSION="${1:-1.0.0}"
 OUT_DIR="${2:-dist-macos}"
 STAGE="$(mktemp -d)"
 SCRIPTS_DIR="$(mktemp -d)"

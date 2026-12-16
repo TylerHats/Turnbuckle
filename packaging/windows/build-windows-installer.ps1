@@ -1,5 +1,5 @@
 param(
-  [string]$Version = "0.1.0",
+  [string]$Version = "1.0.0",
   [string]$BinDir = "target\x86_64-pc-windows-gnu\release",
   [string]$OutDir = "dist-windows"
 )

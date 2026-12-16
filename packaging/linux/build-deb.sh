@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.1.0}"
+VERSION="${1:-1.0.0}"
 ARCH="${2:-amd64}" # amd64 | arm64
 BIN_DIR="${3:-target/release}"
 OUT_DIR="${4:-dist-linux}"
