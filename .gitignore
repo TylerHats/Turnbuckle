@@ -1,0 +1,11 @@
+target/
+web/node_modules/
+web/dist/
+data/
+.env
+*.db
+*.db-wal
+*.db-shm
+.vault-key.json
+dist-macos/
+scratch/

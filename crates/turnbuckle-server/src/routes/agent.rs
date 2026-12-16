@@ -1,0 +1,561 @@
+//! Agent endpoints:
+//! - `GET /api/agent/network-config` (HTTPS port & STUN/TURN/WSS sync)
+//! - `GET /api/agent/branding` (white-label sync)
+//! - `POST /api/agent/enroll` (generic post-login OR pre-keyed user/floating-slot token)
+//! - `POST /api/agent/switch-tenant` (Tray Tenant Switcher)
+//! - `GET /ws/agent` (live control WSS + rolling-window activity heartbeats + posture)
+//! - `GET /ws/relay` (authenticated WSS WireGuard packet relay)
+
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        ConnectInfo, Query, State,
+    },
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    Json,
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use chrono::{Duration, Utc};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use std::net::SocketAddr;
+use tokio::sync::mpsc;
+use turnbuckle_crypto::{is_valid_wireguard_pubkey, random_token_urlsafe, sha256_hex};
+use turnbuckle_db::{DeviceRecord, VpnSessionRecord};
+use turnbuckle_proto::{ControlWsMessage, DeviceState, SessionAuthMode};
+use uuid::Uuid;
+
+use crate::middleware::extract_client_info;
+use crate::services::{alerts, peermap};
+use crate::state::AppState;
+
+pub async fn get_network_config(State(state): State<AppState>) -> impl IntoResponse {
+    let net = state.relay.get_config().await;
+    Json(serde_json::json!({
+        "server_version": state.version,
+        "network": net
+    }))
+}
+
+pub async fn get_agent_branding(State(state): State<AppState>) -> impl IntoResponse {
+    let b = state.branding.read().await.clone();
+    Json(b)
+}
+
+#[derive(Deserialize)]
+pub struct EnrollReq {
+    pub name: String,
+    pub os: String,
+    pub arch: String,
+    pub agent_version: Option<String>,
+    pub wg_public_key: String,
+    pub enrollment_token: Option<String>,
+    pub advertised_routes: Option<Vec<String>>,
+    pub is_exit_node: Option<bool>,
+}
+
+pub async fn enroll_device(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(req): Json<EnrollReq>,
+) -> impl IntoResponse {
+    let trusted = state.trusted_proxy_nets().await;
+    let cinfo = extract_client_info(connect.map(|c| c.0), &headers, &trusted);
+    if !state
+        .rate_limiter
+        .check_and_record(&format!("enroll:{}", cinfo.ip), 30, 300)
+        .await
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(serde_json::json!({ "error": "rate_limited" })),
+        )
+            .into_response();
+    }
+
+    if !is_valid_wireguard_pubkey(&req.wg_public_key) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid_wireguard_public_key" })),
+        )
+            .into_response();
+    }
+
+    let device_secret = random_token_urlsafe(32);
+    let device_secret_hash = sha256_hex(device_secret.as_bytes());
+    let dev_id = Uuid::new_v4().to_string();
+
+    if let Some(raw_tok) = req
+        .enrollment_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let tok_hash = sha256_hex(raw_tok.as_bytes());
+        let Ok(Some(tok)) = state.db.consume_enrollment_token_by_hash(&tok_hash).await else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "invalid_or_expired_enrollment_token" })),
+            )
+                .into_response();
+        };
+        let Ok(Some(tenant)) = state.db.get_tenant(&tok.tenant_id).await else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": "tenant_not_found" })),
+            )
+                .into_response();
+        };
+        let overlay_ip = match state
+            .db
+            .allocate_device_ip(&tenant.id, &tenant.overlay_cidr)
+            .await
+        {
+            Ok(ip) => ip,
+            Err(e) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response()
+            }
+        };
+
+        // Determine whether this is a Floating Empty User Slot or User-Bound Token
+        let dev_state = if tok.bound_user_id.is_none() {
+            DeviceState::FloatingUnassigned
+        } else if tok.auto_approve || !tenant.session_policy.require_admin_device_approval {
+            DeviceState::Active
+        } else {
+            DeviceState::PendingApproval
+        };
+
+        let is_escape = tok.allow_escape
+            && req
+                .advertised_routes
+                .as_ref()
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+        let is_exit = tok.allow_exit && req.is_exit_node.unwrap_or(false);
+
+        let dev = DeviceRecord {
+            id: dev_id.clone(),
+            tenant_id: tenant.id.clone(),
+            owner_user_id: tok.bound_user_id.clone(),
+            name: req.name.trim().to_string(),
+            os: req.os.trim().to_lowercase(),
+            arch: req.arch.trim().to_lowercase(),
+            agent_version: req
+                .agent_version
+                .unwrap_or_else(|| state.version.clone()),
+            wg_public_key: req.wg_public_key.trim().to_string(),
+            overlay_ip: overlay_ip.clone(),
+            state: dev_state,
+            device_secret_hash,
+            is_escape_endpoint: is_escape,
+            escape_priority: 100,
+            advertised_routes: if is_escape {
+                req.advertised_routes.unwrap_or_default()
+            } else {
+                vec![]
+            },
+            is_exit_node: is_exit,
+            exit_priority: 100,
+            selected_exit_node_id: None,
+            tags: vec![],
+            last_seen_at: Some(Utc::now()),
+            last_activity_at: None,
+            last_endpoint: None,
+            posture_json: None,
+            posture_ok: true,
+            created_at: Utc::now(),
+        };
+
+        if let Err(e) = state.db.create_device(&dev).await {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+
+        // If user-bound and active, create initial VPN session
+        if let Some(uid) = &tok.bound_user_id {
+            if dev.state == DeviceState::Active {
+                let now = Utc::now();
+                let idle_exp = match tenant.session_policy.mode {
+                    SessionAuthMode::RollingWindow => {
+                        Some(now + Duration::seconds(tenant.session_policy.idle_timeout_secs as i64))
+                    }
+                    _ => None,
+                };
+                let hard_exp = match tenant.session_policy.mode {
+                    SessionAuthMode::AlwaysOn => None,
+                    _ => tenant
+                        .session_policy
+                        .max_lifetime_secs
+                        .map(|s| now + Duration::seconds(s as i64)),
+                };
+                let _ = state
+                    .db
+                    .upsert_vpn_session(&VpnSessionRecord {
+                        id: Uuid::new_v4().to_string(),
+                        device_id: dev.id.clone(),
+                        user_id: uid.clone(),
+                        tenant_id: tenant.id.clone(),
+                        auth_method: "prekeyed_token".to_string(),
+                        mfa_verified: false,
+                        started_at: now,
+                        last_activity_at: now,
+                        idle_expires_at: idle_exp,
+                        hard_expires_at: hard_exp,
+                        warned_at: None,
+                        revoked_at: None,
+                    })
+                    .await;
+            }
+        }
+
+        if let Ok(audit) = state
+            .db
+            .append_audit(
+                &state.vault,
+                Some(&tenant.id),
+                tok.bound_user_id.as_deref(),
+                None,
+                "device.enrolled",
+                "device",
+                Some(&dev.id),
+                &cinfo.ip.to_string(),
+                &serde_json::json!({ "mode": "prekeyed", "state": dev.state }),
+            )
+            .await
+        {
+            alerts::dispatch_audit_alert(state.clone(), audit);
+        }
+
+        return Json(serde_json::json!({
+            "device_id": dev.id,
+            "device_secret": device_secret,
+            "tenant_id": tenant.id,
+            "overlay_ip": overlay_ip,
+            "state": dev.state
+        }))
+        .into_response();
+    }
+
+    // Generic enrollment (no tenant token): attach to first tenant in FloatingUnassigned until user logs in via browser!
+    let tenants = state.db.list_tenants().await.unwrap_or_default();
+    let Some(first_tenant) = tenants.into_iter().next() else {
+        return (
+            StatusCode::PRECONDITION_FAILED,
+            Json(serde_json::json!({ "error": "no_tenants_configured" })),
+        )
+            .into_response();
+    };
+    let overlay_ip = state
+        .db
+        .allocate_device_ip(&first_tenant.id, &first_tenant.overlay_cidr)
+        .await
+        .unwrap_or_else(|_| "100.64.0.250".to_string());
+
+    let dev = DeviceRecord {
+        id: dev_id.clone(),
+        tenant_id: first_tenant.id.clone(),
+        owner_user_id: None,
+        name: req.name.trim().to_string(),
+        os: req.os.trim().to_lowercase(),
+        arch: req.arch.trim().to_lowercase(),
+        agent_version: req
+            .agent_version
+            .unwrap_or_else(|| state.version.clone()),
+        wg_public_key: req.wg_public_key.trim().to_string(),
+        overlay_ip: overlay_ip.clone(),
+        state: DeviceState::FloatingUnassigned,
+        device_secret_hash,
+        is_escape_endpoint: false,
+        escape_priority: 100,
+        advertised_routes: vec![],
+        is_exit_node: false,
+        exit_priority: 100,
+        selected_exit_node_id: None,
+        tags: vec![],
+        last_seen_at: Some(Utc::now()),
+        last_activity_at: None,
+        last_endpoint: None,
+        posture_json: None,
+        posture_ok: true,
+        created_at: Utc::now(),
+    };
+    if let Err(e) = state.db.create_device(&dev).await {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    Json(serde_json::json!({
+        "device_id": dev.id,
+        "device_secret": device_secret,
+        "tenant_id": first_tenant.id,
+        "overlay_ip": overlay_ip,
+        "state": dev.state
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct AgentWsAuthQuery {
+    pub device_id: Option<String>,
+    pub device_secret: Option<String>,
+}
+
+async fn authenticate_device_headers_or_query(
+    state: &AppState,
+    headers: &HeaderMap,
+    q: &AgentWsAuthQuery,
+) -> Option<DeviceRecord> {
+    let dev_id = headers
+        .get("x-device-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .or_else(|| q.device_id.clone())?;
+    let dev_sec = headers
+        .get("x-device-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string())
+        .or_else(|| q.device_secret.clone())?;
+    let dev = state.db.get_device(&dev_id).await.ok().flatten()?;
+    let expected_hash = sha256_hex(dev_sec.as_bytes());
+    if turnbuckle_crypto::constant_time_eq_hex(&dev.device_secret_hash, &expected_hash) {
+        Some(dev)
+    } else {
+        None
+    }
+}
+
+pub async fn ws_agent_control(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AgentWsAuthQuery>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    let Some(dev) = authenticate_device_headers_or_query(&state, &headers, &q).await else {
+        return (StatusCode::UNAUTHORIZED, "Invalid device credentials").into_response();
+    };
+    ws.on_upgrade(move |socket| handle_agent_ws(state, dev.id, socket))
+}
+
+async fn handle_agent_ws(state: AppState, device_id: String, socket: WebSocket) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (tx, mut rx) = mpsc::channel::<ControlWsMessage>(64);
+
+    state.hub.agent_senders.write().await.insert(device_id.clone(), tx.clone());
+    state.hub.online_device_ids.write().await.insert(device_id.clone());
+
+    // Push initial branding, network port config, and peer map
+    let brand = state.branding.read().await.clone();
+    let _ = tx.try_send(ControlWsMessage::BrandingUpdate { branding: brand });
+    let net_cfg = state.relay.get_config().await;
+    let _ = tx.try_send(ControlWsMessage::NetworkConfigUpdate { network: net_cfg });
+    if let Ok(pm) = peermap::compile_peer_map_for_device(&state, &device_id).await {
+        let _ = tx.try_send(ControlWsMessage::PeerMapUpdate { payload: pm });
+    }
+
+    let writer = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if let Ok(text) = serde_json::to_string(&msg) {
+                if ws_tx.send(Message::Text(text)).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    while let Some(Ok(frame)) = ws_rx.next().await {
+        let Message::Text(txt) = frame else {
+            continue;
+        };
+        let Ok(msg) = serde_json::from_str::<ControlWsMessage>(&txt) else {
+            continue;
+        };
+        match msg {
+            ControlWsMessage::ActivityHeartbeat {
+                rx_bytes: _,
+                tx_bytes: _,
+                user_active,
+            } => {
+                if let Ok(Some(mut dev)) = state.db.get_device(&device_id).await {
+                    let now = Utc::now();
+                    dev.last_seen_at = Some(now);
+                    if user_active {
+                        dev.last_activity_at = Some(now);
+                    }
+                    let _ = state.db.update_device(&dev).await;
+
+                    if user_active {
+                        if let (Ok(Some(tenant)), Ok(Some(sess))) = (
+                            state.db.get_tenant(&dev.tenant_id).await,
+                            state.db.get_active_vpn_session(&device_id).await,
+                        ) {
+                            let new_idle = if tenant.session_policy.mode == SessionAuthMode::RollingWindow {
+                                Some(now + Duration::seconds(tenant.session_policy.idle_timeout_secs as i64))
+                            } else {
+                                None
+                            };
+                            let _ = state.db.touch_vpn_session_activity(&sess.id, new_idle).await;
+                        }
+                    }
+                }
+            }
+            ControlWsMessage::EndpointCandidate {
+                public_addr,
+                local_addrs: _,
+            } => {
+                if let Ok(Some(mut dev)) = state.db.get_device(&device_id).await {
+                    dev.last_endpoint = Some(public_addr);
+                    dev.last_seen_at = Some(Utc::now());
+                    let _ = state.db.update_device(&dev).await;
+                    peermap::push_tenant_peer_maps(&state, &dev.tenant_id).await;
+                }
+            }
+            ControlWsMessage::PostureSubmission { report } => {
+                if let Ok(Some(mut dev)) = state.db.get_device(&device_id).await {
+                    let val = serde_json::to_value(&report).ok();
+                    if let Ok(Some(tenant)) = state.db.get_tenant(&dev.tenant_id).await {
+                        let (ok, _) = peermap::evaluate_posture(&tenant.posture_policy, val.as_ref());
+                        dev.posture_ok = ok;
+                    }
+                    dev.posture_json = val;
+                    let _ = state.db.update_device(&dev).await;
+                    if let Ok(pm) = peermap::compile_peer_map_for_device(&state, &device_id).await {
+                        let _ = tx.try_send(ControlWsMessage::PeerMapUpdate { payload: pm });
+                    }
+                }
+            }
+            ControlWsMessage::SelectExitNode {
+                exit_node_device_id,
+            } => {
+                if let Ok(Some(mut dev)) = state.db.get_device(&device_id).await {
+                    dev.selected_exit_node_id = exit_node_device_id.map(|u| u.to_string());
+                    let _ = state.db.update_device(&dev).await;
+                    if let Ok(pm) = peermap::compile_peer_map_for_device(&state, &device_id).await {
+                        let _ = tx.try_send(ControlWsMessage::PeerMapUpdate { payload: pm });
+                    }
+                }
+            }
+            ControlWsMessage::Ping { ts } => {
+                let _ = tx.try_send(ControlWsMessage::Pong { ts });
+            }
+            _ => {}
+        }
+    }
+
+    state.hub.agent_senders.write().await.remove(&device_id);
+    state.hub.online_device_ids.write().await.remove(&device_id);
+    if let Ok(Some(dev)) = state.db.get_device(&device_id).await {
+        if dev.is_escape_endpoint {
+            peermap::push_tenant_peer_maps(&state, &dev.tenant_id).await;
+        }
+    }
+    writer.abort();
+}
+
+#[derive(Deserialize)]
+pub struct WssRelayQuery {
+    pub ticket: String,
+}
+
+pub async fn ws_relay_upgrade(
+    State(state): State<AppState>,
+    Query(q): Query<WssRelayQuery>,
+    ws: WebSocketUpgrade,
+) -> impl IntoResponse {
+    // Ticket format: <device_id>|<wg_pubkey_b64>|<exp_unix>|<hmac_sig>
+    let parts: Vec<&str> = q.ticket.splitn(4, '|').collect();
+    if parts.len() != 4 {
+        return (StatusCode::UNAUTHORIZED, "Malformed relay ticket").into_response();
+    }
+    let msg = format!("{}|{}|{}", parts[0], parts[1], parts[2]);
+    if !state
+        .vault
+        .verify_hmac_sha256_hex("wss-relay-ticket", msg.as_bytes(), parts[3])
+    {
+        return (StatusCode::UNAUTHORIZED, "Invalid relay ticket signature").into_response();
+    }
+    let Ok(exp) = parts[2].parse::<i64>() else {
+        return (StatusCode::UNAUTHORIZED, "Invalid ticket expiry").into_response();
+    };
+    if Utc::now().timestamp() > exp {
+        return (StatusCode::UNAUTHORIZED, "Expired relay ticket").into_response();
+    }
+    let Ok(pk_bytes) = B64.decode(parts[1]) else {
+        return (StatusCode::BAD_REQUEST, "Invalid WG pubkey").into_response();
+    };
+    if pk_bytes.len() != 32 {
+        return (StatusCode::BAD_REQUEST, "Invalid WG pubkey length").into_response();
+    }
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(&pk_bytes);
+
+    let hub = state.relay.wss_hub.clone();
+    ws.on_upgrade(move |socket| async move {
+        hub.handle_connection(socket, pk).await;
+    })
+}
+
+#[derive(Deserialize)]
+pub struct SwitchTenantReq {
+    pub device_id: String,
+    pub device_secret: String,
+    pub target_tenant_id: String,
+}
+
+pub async fn switch_device_tenant(
+    State(state): State<AppState>,
+    Json(req): Json<SwitchTenantReq>,
+) -> impl IntoResponse {
+    let Ok(Some(mut dev)) = state.db.get_device(&req.device_id).await else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "device_not_found"}))).into_response();
+    };
+    if !turnbuckle_crypto::constant_time_eq_hex(
+        &dev.device_secret_hash,
+        &sha256_hex(req.device_secret.as_bytes()),
+    ) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
+    }
+    let Some(uid) = dev.owner_user_id.clone() else {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "floating_device_must_login"}))).into_response();
+    };
+    let memberships = state.db.list_user_memberships(&uid).await.unwrap_or_default();
+    if !memberships.iter().any(|m| m.tenant_id == req.target_tenant_id) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "not_member_of_target_tenant"}))).into_response();
+    }
+    let Ok(Some(tenant)) = state.db.get_tenant(&req.target_tenant_id).await else {
+        return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "tenant_not_found"}))).into_response();
+    };
+    let new_ip = state
+        .db
+        .allocate_device_ip(&tenant.id, &tenant.overlay_cidr)
+        .await
+        .unwrap_or(dev.overlay_ip.clone());
+
+    let old_tenant = dev.tenant_id.clone();
+    dev.tenant_id = tenant.id.clone();
+    dev.overlay_ip = new_ip;
+    dev.selected_exit_node_id = None;
+    let _ = state.db.update_device(&dev).await;
+
+    peermap::push_tenant_peer_maps(&state, &old_tenant).await;
+    if let Ok(pm) = peermap::compile_peer_map_for_device(&state, &dev.id).await {
+        state
+            .hub
+            .send_to_device(&dev.id, ControlWsMessage::PeerMapUpdate { payload: pm.clone() })
+            .await;
+        return Json(serde_json::json!({ "ok": true, "peer_map": pm })).into_response();
+    }
+    Json(serde_json::json!({ "ok": true })).into_response()
+}

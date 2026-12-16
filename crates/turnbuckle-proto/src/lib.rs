@@ -1,0 +1,555 @@
+//! Shared protocol types, RBAC permissions, tenant policies, WireGuard peer-map payloads,
+//! control-plane WebSocket messages, and agent-tray IPC contracts for Turnbuckle.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+/// Fine-grained RBAC permissions across Global Admin, Tenant Admin, and User scopes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Permission {
+    // Global / System permissions
+    SystemSettingsRead,
+    SystemSettingsWrite,
+    SystemTenantsManage,
+    SystemBridgesManage,
+    SystemOidcManage,
+    SystemRelayManage,
+    SystemBrandingManage,
+    SystemSmtpManage,
+    SystemSigningManage,
+    SystemBackupsManage,
+    SystemUpdatesManage,
+    SystemAuditRead,
+    SystemAuditExport,
+    SystemSiemManage,
+    SystemDownloadSafetyManage,
+
+    // Tenant permissions
+    TenantSettingsRead,
+    TenantSettingsWrite,
+    TenantUsersManage,
+    TenantRolesManage,
+    TenantDevicesRead,
+    TenantDevicesApprove,
+    TenantDevicesManage,
+    TenantPrekeyedTokensManage,
+    TenantModulesManage,
+    TenantAclManage,
+    TenantResourcesManage,
+    TenantDnsManage,
+    TenantPostureManage,
+    TenantJitApprove,
+    TenantAuditRead,
+    TenantWgConfigManage,
+
+    // Self-service permissions
+    SelfDevicesManage,
+    SelfWgConfigCreate,
+    SelfJitRequest,
+    SelfMfaManage,
+}
+
+impl Permission {
+    pub fn all() -> BTreeSet<Self> {
+        use Permission::*;
+        [
+            SystemSettingsRead,
+            SystemSettingsWrite,
+            SystemTenantsManage,
+            SystemBridgesManage,
+            SystemOidcManage,
+            SystemRelayManage,
+            SystemBrandingManage,
+            SystemSmtpManage,
+            SystemSigningManage,
+            SystemBackupsManage,
+            SystemUpdatesManage,
+            SystemAuditRead,
+            SystemAuditExport,
+            SystemSiemManage,
+            SystemDownloadSafetyManage,
+            TenantSettingsRead,
+            TenantSettingsWrite,
+            TenantUsersManage,
+            TenantRolesManage,
+            TenantDevicesRead,
+            TenantDevicesApprove,
+            TenantDevicesManage,
+            TenantPrekeyedTokensManage,
+            TenantModulesManage,
+            TenantAclManage,
+            TenantResourcesManage,
+            TenantDnsManage,
+            TenantPostureManage,
+            TenantJitApprove,
+            TenantAuditRead,
+            TenantWgConfigManage,
+            SelfDevicesManage,
+            SelfWgConfigCreate,
+            SelfJitRequest,
+            SelfMfaManage,
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    pub fn default_tenant_admin() -> BTreeSet<Self> {
+        use Permission::*;
+        [
+            TenantSettingsRead,
+            TenantSettingsWrite,
+            TenantUsersManage,
+            TenantRolesManage,
+            TenantDevicesRead,
+            TenantDevicesApprove,
+            TenantDevicesManage,
+            TenantPrekeyedTokensManage,
+            TenantModulesManage,
+            TenantAclManage,
+            TenantResourcesManage,
+            TenantDnsManage,
+            TenantPostureManage,
+            TenantJitApprove,
+            TenantAuditRead,
+            TenantWgConfigManage,
+            SelfDevicesManage,
+            SelfWgConfigCreate,
+            SelfJitRequest,
+            SelfMfaManage,
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    pub fn default_standard_user() -> BTreeSet<Self> {
+        use Permission::*;
+        [
+            SelfDevicesManage,
+            SelfWgConfigCreate,
+            SelfJitRequest,
+            SelfMfaManage,
+        ]
+        .into_iter()
+        .collect()
+    }
+}
+
+/// Optional enterprise modules toggleable independently per tenant.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TenantModuleFlags {
+    pub zero_trust_acls: bool,
+    pub fqdn_app_resources: bool,
+    pub ha_escape_failover: bool,
+    pub device_posture_checks: bool,
+    pub trusted_network_auto_pause: bool,
+    pub internal_mesh_dns: bool,
+    pub jit_temporary_access: bool,
+    pub standard_wg_config_export: bool,
+    pub audit_logs_siem_alerts: bool,
+    pub self_service_password_reset: bool,
+}
+
+impl Default for TenantModuleFlags {
+    fn default() -> Self {
+        Self {
+            zero_trust_acls: false, // false = flat Standard VPN mode; true = Zero-Trust micro-segmentation
+            fqdn_app_resources: true,
+            ha_escape_failover: true,
+            device_posture_checks: false,
+            trusted_network_auto_pause: true,
+            internal_mesh_dns: true,
+            jit_temporary_access: false,
+            standard_wg_config_export: true,
+            audit_logs_siem_alerts: true,
+            self_service_password_reset: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAuthMode {
+    /// Tailscale-like Always-On mode: no periodic re-authentication required once enrolled.
+    AlwaysOn,
+    /// Fixed absolute lifetime from sign-in.
+    Fixed,
+    /// Rolling inactivity window: stays alive during active workday use, expires overnight/weekends.
+    RollingWindow,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionAuthPolicy {
+    pub mode: SessionAuthMode,
+    /// Rolling inactivity timeout in seconds (e.g. 28800 = 8h).
+    pub idle_timeout_secs: u64,
+    /// Maximum hard lifetime cap in seconds (optional for RollingWindow, required for Fixed).
+    pub max_lifetime_secs: Option<u64>,
+    /// Advance notification warning threshold in seconds before expiry (e.g. 900 = 15 min).
+    pub warn_before_secs: u64,
+    pub require_mfa: bool,
+    pub require_passkey: bool,
+    pub require_oidc: bool,
+    pub allow_local_auth: bool,
+    pub require_admin_device_approval: bool,
+}
+
+impl Default for SessionAuthPolicy {
+    fn default() -> Self {
+        Self {
+            mode: SessionAuthMode::RollingWindow,
+            idle_timeout_secs: 8 * 3600,
+            max_lifetime_secs: Some(7 * 24 * 3600),
+            warn_before_secs: 15 * 60,
+            require_mfa: false,
+            require_passkey: false,
+            require_oidc: false,
+            allow_local_auth: true,
+            require_admin_device_approval: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalRuleMatchType {
+    LocalSubnetCidr,
+    AdapterName,
+    AdapterType,
+    DnsSuffix,
+    DefaultGatewayMacOrIp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalRuleAction {
+    BypassVpnDns,
+    PauseTunnel,
+    SplitTunnelLocal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalBypassRule {
+    pub id: String,
+    pub name: String,
+    pub match_type: LocalRuleMatchType,
+    pub pattern: String,
+    pub action: LocalRuleAction,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrivateDnsRecord {
+    pub id: String,
+    pub hostname: String,
+    pub record_type: String, // A, AAAA, CNAME
+    pub value: String,
+    pub ttl: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DnsPolicy {
+    /// Master toggle: whether VPN endpoints use VPN DNS at all.
+    pub use_vpn_dns: bool,
+    /// Upstream DNS servers pushed when VPN DNS is active.
+    pub upstream_servers: Vec<String>,
+    /// Search/split-DNS domains routed through VPN DNS.
+    pub split_domains: Vec<String>,
+    /// Enable `<device>.<tenant>.internal` automatic Mesh DNS.
+    pub mesh_magic_dns: bool,
+    pub mesh_domain_suffix: String,
+    /// Custom tenant split-horizon DNS records.
+    pub custom_records: Vec<PrivateDnsRecord>,
+    /// Local network / adapter conditional bypass and trusted-network auto-pause rules.
+    pub local_bypass_rules: Vec<LocalBypassRule>,
+    /// Strict kill switch when off trusted local networks.
+    pub kill_switch_enabled: bool,
+}
+
+impl Default for DnsPolicy {
+    fn default() -> Self {
+        Self {
+            use_vpn_dns: true,
+            upstream_servers: vec!["1.1.1.1".to_string(), "9.9.9.9".to_string()],
+            split_domains: vec![],
+            mesh_magic_dns: true,
+            mesh_domain_suffix: "turnbuckle.internal".to_string(),
+            custom_records: vec![],
+            local_bypass_rules: vec![],
+            kill_switch_enabled: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PosturePolicy {
+    pub enabled: bool,
+    pub min_windows_build: Option<u32>,
+    pub min_macos_version: Option<String>,
+    pub min_linux_kernel: Option<String>,
+    pub require_disk_encryption: bool,
+    pub require_firewall_enabled: bool,
+    pub require_domain_or_mdm_join: bool,
+    pub required_processes: Vec<String>,
+    pub quarantine_on_failure: bool,
+}
+
+impl Default for PosturePolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_windows_build: None,
+            min_macos_version: None,
+            min_linux_kernel: None,
+            require_disk_encryption: false,
+            require_firewall_enabled: false,
+            require_domain_or_mdm_join: false,
+            required_processes: vec![],
+            quarantine_on_failure: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PostureReport {
+    pub os: String,
+    pub os_version: String,
+    pub kernel_version: Option<String>,
+    pub windows_build: Option<u32>,
+    pub disk_encrypted: Option<bool>,
+    pub firewall_enabled: Option<bool>,
+    pub domain_or_mdm_joined: Option<bool>,
+    pub running_processes: Vec<String>,
+    pub reported_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrandingConfig {
+    pub app_name: String,
+    pub tagline: String,
+    pub primary_color: String,
+    pub accent_color: String,
+    pub secondary_color: String,
+    pub theme_mode: ThemeMode,
+    pub logo_url: String,
+    pub tray_light_url: String,
+    pub tray_dark_url: String,
+    pub favicon_url: String,
+    pub revision: u64,
+}
+
+impl Default for BrandingConfig {
+    fn default() -> Self {
+        Self {
+            app_name: "Turnbuckle".to_string(),
+            tagline: "Multi-Tenant Enterprise WireGuard VPN & Zero-Trust Access".to_string(),
+            primary_color: "#2563EB".to_string(),
+            accent_color: "#0EA5E9".to_string(),
+            secondary_color: "#2DD4BF".to_string(),
+            theme_mode: ThemeMode::System,
+            logo_url: "/branding/logo.png".to_string(),
+            tray_light_url: "/branding/tray-light.png".to_string(),
+            tray_dark_url: "/branding/tray-dark.png".to_string(),
+            favicon_url: "/branding/favicon.ico".to_string(),
+            revision: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RelayNetworkConfig {
+    /// Server-wide module switch: true = built-in STUN/STUNS/TURN/TURNS/WSS-Relay; false = external Coturn.
+    pub builtin_relay_enabled: bool,
+    pub public_host: String,
+    pub stun_port: u16,
+    pub stuns_port: u16,
+    pub turn_port: u16,
+    pub turns_port: u16,
+    pub wss_relay_enabled: bool,
+    pub wss_relay_path: String,
+    /// Used when `builtin_relay_enabled == false`.
+    pub external_stun_urls: Vec<String>,
+    pub external_turn_urls: Vec<String>,
+    pub external_turn_shared_secret_configured: bool,
+    pub revision: u64,
+}
+
+impl Default for RelayNetworkConfig {
+    fn default() -> Self {
+        Self {
+            builtin_relay_enabled: true,
+            public_host: "localhost".to_string(),
+            stun_port: 3478,
+            stuns_port: 5349,
+            turn_port: 3478,
+            turns_port: 5349,
+            wss_relay_enabled: true,
+            wss_relay_path: "/ws/relay".to_string(),
+            external_stun_urls: vec![],
+            external_turn_urls: vec![],
+            external_turn_shared_secret_configured: false,
+            revision: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceState {
+    FloatingUnassigned,
+    PendingApproval,
+    Active,
+    PausedReauth,
+    PausedPosture,
+    Revoked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompiledPeer {
+    pub device_id: Uuid,
+    pub tenant_id: Uuid,
+    pub name: String,
+    pub fqdn: Option<String>,
+    pub wg_public_key: String,
+    pub overlay_ip: String,
+    pub allowed_ips: Vec<String>,
+    pub endpoints: Vec<String>,
+    pub is_escape_endpoint: bool,
+    pub is_exit_node: bool,
+    pub is_bridged: bool,
+    pub persistent_keepalive: u16,
+    pub allowed_ports: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnCredential {
+    pub urls: Vec<String>,
+    pub username: String,
+    pub password: String,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FqdnTargetRoute {
+    pub resource_id: Uuid,
+    pub fqdn_pattern: String,
+    pub ports: Vec<String>,
+    pub escape_device_id: Uuid,
+    pub escape_overlay_ip: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerMapPayload {
+    pub device_id: Uuid,
+    pub tenant_id: Uuid,
+    pub tenant_name: String,
+    pub device_state: DeviceState,
+    pub overlay_ip: String,
+    pub overlay_cidr: String,
+    pub interface_mtu: u16,
+    pub peers: Vec<CompiledPeer>,
+    pub dns_policy: DnsPolicy,
+    pub fqdn_targets: Vec<FqdnTargetRoute>,
+    pub selected_exit_node_id: Option<Uuid>,
+    pub turn_credentials: Option<TurnCredential>,
+    pub wss_relay_ticket: Option<String>,
+    pub session_expires_at: Option<DateTime<Utc>>,
+    pub session_mode: SessionAuthMode,
+    pub posture_policy: PosturePolicy,
+    pub status_reason: Option<String>,
+    pub compiled_at: DateTime<Utc>,
+}
+
+/// Messages exchanged over `/ws/agent` between control plane and endpoint daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ControlWsMessage {
+    PeerMapUpdate { payload: PeerMapPayload },
+    BrandingUpdate { branding: BrandingConfig },
+    NetworkConfigUpdate { network: RelayNetworkConfig },
+    SessionExpiringSoon { expires_at: DateTime<Utc>, seconds_remaining: u64 },
+    ReauthRequired { reason: String, login_url: String },
+    OtaUpdateAvailable { version: String, sha256: String, download_url: String, mandatory: bool },
+    RequestPostureRefresh,
+    EndpointCandidate { public_addr: String, local_addrs: Vec<String> },
+    ActivityHeartbeat { rx_bytes: u64, tx_bytes: u64, user_active: bool },
+    PostureSubmission { report: PostureReport },
+    SelectExitNode { exit_node_device_id: Option<Uuid> },
+    Ping { ts: i64 },
+    Pong { ts: i64 },
+}
+
+/// Local IPC contract between `turnbuckle-agent` daemon and `turnbuckle-tray`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum AgentIpcRequest {
+    GetStatus,
+    Connect,
+    Disconnect,
+    SwitchTenant { tenant_id: Uuid },
+    SelectExitNode { device_id: Option<Uuid> },
+    StartLogin { tenant_slug: Option<String> },
+    Logout,
+    RunDiagnostics,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TenantMembershipSummary {
+    pub tenant_id: Uuid,
+    pub tenant_name: String,
+    pub tenant_slug: String,
+    pub role_name: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExitNodeSummary {
+    pub device_id: Uuid,
+    pub name: String,
+    pub overlay_ip: String,
+    pub online: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStatusSnapshot {
+    pub connected: bool,
+    pub tunnel_up: bool,
+    pub headless: bool,
+    pub device_id: Option<Uuid>,
+    pub device_name: String,
+    pub device_state: DeviceState,
+    pub overlay_ip: Option<String>,
+    pub server_url: String,
+    pub user_email: Option<String>,
+    pub active_tenant: Option<TenantMembershipSummary>,
+    pub available_tenants: Vec<TenantMembershipSummary>,
+    pub available_exit_nodes: Vec<ExitNodeSummary>,
+    pub selected_exit_node_id: Option<Uuid>,
+    pub dns_bypassed_reason: Option<String>,
+    pub trusted_network_paused_reason: Option<String>,
+    pub session_expires_at: Option<DateTime<Utc>>,
+    pub session_warning: Option<String>,
+    pub pending_login_url: Option<String>,
+    pub branding: BrandingConfig,
+    pub network_config: RelayNetworkConfig,
+    pub peer_count: usize,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub agent_version: String,
+}

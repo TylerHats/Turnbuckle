@@ -1,0 +1,8 @@
+{
+  "app_name": "Turnbuckle",
+  "tagline": "Multi-Tenant Enterprise WireGuard VPN & Zero-Trust Access",
+  "primary_color": "#2563EB",
+  "accent_color": "#0EA5E9",
+  "secondary_color": "#2DD4BF",
+  "theme_mode": "system"
+}

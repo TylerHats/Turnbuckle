@@ -1,0 +1,50 @@
+name: Agent Release Bundles (Windows & Linux)
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-agents:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install cross-compilers
+        run: |
+          sudo apt-get update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 gcc-aarch64-linux-gnu
+
+      - name: Add targets
+        run: rustup target add x86_64-pc-windows-gnu aarch64-unknown-linux-gnu
+
+      - name: Build Linux amd64 & arm64 + Windows amd64 agents
+        run: |
+          cargo build --release -p turnbuckle-agent -p turnbuckle-tray
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+            cargo build --release --target aarch64-unknown-linux-gnu -p turnbuckle-agent -p turnbuckle-tray
+          cargo build --release --target x86_64-pc-windows-gnu -p turnbuckle-agent -p turnbuckle-tray
+
+      - name: Package bundles
+        run: |
+          mkdir -p dist
+          tar -czf dist/turnbuckle-agent-linux-amd64.tar.gz -C target/release turnbuckle-agent turnbuckle-tray
+          tar -czf dist/turnbuckle-agent-linux-arm64.tar.gz -C target/aarch64-unknown-linux-gnu/release turnbuckle-agent turnbuckle-tray
+          cp target/x86_64-pc-windows-gnu/release/turnbuckle-agent.exe dist/turnbuckle-agent-windows-amd64.exe
+          cp target/x86_64-pc-windows-gnu/release/turnbuckle-tray.exe dist/turnbuckle-tray-windows-amd64.exe
+          sha256sum dist/* > dist/SHA256SUMS.txt
+
+      - name: Upload release assets
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" dist/* --clobber

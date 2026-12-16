@@ -1,0 +1,170 @@
+import React, { useEffect, useState } from 'react';
+import { LogOut, Download, UserCheck, Building, Settings } from 'lucide-react';
+import { apiFetch, applyBrandingToDocument } from './api';
+import type { BrandingConfig, TenantMembership, UserRecord } from './types';
+import { OobeWizard } from './pages/OobeWizard';
+import { LoginPage } from './pages/LoginPage';
+import { PublicDownloadPage } from './pages/PublicDownloadPage';
+import { DeviceAuthPage } from './pages/DeviceAuthPage';
+import { SelfServicePage } from './pages/SelfServicePage';
+import { TenantConsole } from './pages/TenantConsole';
+import { SystemAdmin } from './pages/SystemAdmin';
+
+export const App: React.FC = () => {
+  const [branding, setBranding] = useState<BrandingConfig>({
+    app_name: 'Turnbuckle',
+    tagline: 'Multi-Tenant Enterprise WireGuard VPN & Zero-Trust Access',
+    primary_color: '#2563EB',
+    accent_color: '#0EA5E9',
+    secondary_color: '#2DD4BF',
+    theme_mode: 'system',
+    logo_url: '/branding/logo.png',
+    tray_light_url: '/branding/tray-light.png',
+    tray_dark_url: '/branding/tray-dark.png',
+    favicon_url: '/branding/favicon.ico',
+    revision: 1
+  });
+  const [oobeCompleted, setOobeCompleted] = useState<boolean | null>(null);
+  const [user, setUser] = useState<UserRecord | null>(null);
+  const [memberships, setMemberships] = useState<TenantMembership[]>([]);
+  const [passkeys, setPasskeys] = useState<any[]>([]);
+  const [view, setView] = useState<'self' | 'tenant' | 'admin' | 'downloads' | 'device-auth'>('self');
+  const [activeTenantId, setActiveTenantId] = useState<string>('');
+  const [loading, setLoading] = useState(true);
+
+  const path = window.location.pathname;
+  const prekeyedMatch = path.match(/^\/download\/t\/([^/]+)/);
+
+  async function refreshSessionAndHealth() {
+    setLoading(true);
+    try {
+      const [h, b] = await Promise.all([
+        apiFetch<{ oobe_completed: boolean }>('/health'),
+        apiFetch<BrandingConfig>('/branding/public')
+      ]);
+      setOobeCompleted(h.oobe_completed);
+      setBranding(b);
+      applyBrandingToDocument(b);
+
+      if (h.oobe_completed) {
+        try {
+          const me = await apiFetch<{ user: UserRecord; memberships: TenantMembership[]; passkeys: any[] }>('/auth/me');
+          setUser(me.user);
+          setMemberships(me.memberships);
+          setPasskeys(me.passkeys || []);
+          if (!activeTenantId && me.memberships.length > 0) {
+            setActiveTenantId(me.memberships[0].tenant_id);
+          }
+          if (path.startsWith('/device-auth')) setView('device-auth');
+          else if (path.startsWith('/download')) setView('downloads');
+        } catch {
+          setUser(null);
+          if (path.startsWith('/download')) setView('downloads');
+        }
+      }
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    refreshSessionAndHealth();
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const listener = () => applyBrandingToDocument(branding);
+    mq.addEventListener('change', listener);
+    return () => mq.removeEventListener('change', listener);
+  }, []);
+
+  if (loading || oobeCompleted === null) {
+    return <div className="min-h-screen flex items-center justify-center text-sm opacity-75">Loading {branding.app_name}...</div>;
+  }
+
+  if (!oobeCompleted) {
+    return <OobeWizard branding={branding} onComplete={refreshSessionAndHealth} />;
+  }
+
+  if (prekeyedMatch) {
+    return <PublicDownloadPage prekeyedToken={prekeyedMatch[1]} />;
+  }
+
+  if (view === 'downloads' || (!user && path.startsWith('/download'))) {
+    return <PublicDownloadPage onBackToLogin={() => { window.history.pushState({}, '', '/'); setView('self'); }} />;
+  }
+
+  if (!user) {
+    return (
+      <LoginPage
+        branding={branding}
+        onSuccess={refreshSessionAndHealth}
+        onGoDownloads={() => setView('downloads')}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen flex flex-col">
+      <header className="tb-glass sticky top-0 z-20 px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <img src={`${branding.logo_url}?rev=${branding.revision}`} alt="Logo" className="w-8 h-8 object-contain" />
+          <span className="font-bold text-lg tracking-tight">{branding.app_name}</span>
+          {memberships.length > 0 && (
+            <select
+              className="tb-input text-xs py-1 max-w-[180px]"
+              value={activeTenantId}
+              onChange={(e) => setActiveTenantId(e.target.value)}
+            >
+              {memberships.map((m) => (
+                <option key={m.tenant_id} value={m.tenant_id}>{m.tenant_name}</option>
+              ))}
+            </select>
+          )}
+        </div>
+
+        <nav className="flex flex-wrap items-center gap-1.5">
+          <button onClick={() => setView('self')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${view === 'self' ? 'tb-btn-primary' : 'hover:bg-slate-500/10'}`}>
+            <UserCheck className="w-3.5 h-3.5" /> Self-Service
+          </button>
+          {activeTenantId && (
+            <button onClick={() => setView('tenant')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${view === 'tenant' ? 'tb-btn-primary' : 'hover:bg-slate-500/10'}`}>
+              <Building className="w-3.5 h-3.5" /> Tenant Console
+            </button>
+          )}
+          {user.is_global_admin && (
+            <button onClick={() => setView('admin')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${view === 'admin' ? 'tb-btn-primary' : 'hover:bg-slate-500/10'}`}>
+              <Settings className="w-3.5 h-3.5" /> System Admin
+            </button>
+          )}
+          <button onClick={() => setView('downloads')} className="px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 hover:bg-slate-500/10">
+            <Download className="w-3.5 h-3.5" /> Downloads
+          </button>
+          <button
+            onClick={async () => {
+              await apiFetch('/auth/logout', { method: 'POST' });
+              setUser(null);
+            }}
+            className="px-3 py-1.5 rounded-lg text-xs font-medium text-red-400 hover:bg-red-500/10 flex items-center gap-1"
+          >
+            <LogOut className="w-3.5 h-3.5" /> Sign Out
+          </button>
+        </nav>
+      </header>
+
+      <main className="max-w-7xl w-full mx-auto p-6 flex-1">
+        {view === 'device-auth' && <DeviceAuthPage memberships={memberships} />}
+        {view === 'self' && <SelfServicePage user={user} memberships={memberships} passkeys={passkeys} onRefreshMe={refreshSessionAndHealth} />}
+        {view === 'tenant' && activeTenantId && <TenantConsole tenantId={activeTenantId} />}
+        {view === 'admin' && user.is_global_admin && (
+          <SystemAdmin
+            onBrandingChanged={(b) => {
+              setBranding(b);
+              applyBrandingToDocument(b);
+            }}
+            onTenantsChanged={refreshSessionAndHealth}
+          />
+        )}
+      </main>
+    </div>
+  );
+};
+
+export default App;

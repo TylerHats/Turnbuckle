@@ -1,0 +1,33 @@
+services:
+  turnbuckle:
+    image: tylerhats/turnbuckle:latest
+    container_name: turnbuckle
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+      - "5349:5349/tcp"
+    environment:
+      - TURNBUCKLE_PORT=8080
+      - TURNBUCKLE_DATA_DIR=/app/data
+      - TURNBUCKLE_BRANDING_DIR=/app/branding
+      # Optional external PostgreSQL (defaults to WAL-mode SQLite in /app/data/turnbuckle.db)
+      # - DATABASE_URL=postgres://turnbuckle:secret@postgres:5432/turnbuckle
+      # Optional persistent master vault key (auto-generated in /app/data/.vault-key.json if omitted)
+      # - TURNBUCKLE_MASTER_KEY_FILE=/run/secrets/turnbuckle_master_key
+    volumes:
+      - turnbuckle-data:/app/data
+      - turnbuckle-branding:/app/branding
+    cap_drop:
+      - ALL
+    cap_add:
+      - SETUID
+      - SETGID
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  turnbuckle-data:
+  turnbuckle-branding:

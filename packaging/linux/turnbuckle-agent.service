@@ -1,0 +1,14 @@
+[Unit]
+Description=Turnbuckle Enterprise WireGuard Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/turnbuckle-agent service
+Restart=always
+RestartSec=3
+Environment=TURNBUCKLE_AGENT_DIR=/var/lib/turnbuckle
+
+[Install]
+WantedBy=multi-user.target

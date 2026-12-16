@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-workspace:
+    name: Rust Test Suite, Release & Windows PE Cross-Build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install MinGW & build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 shellcheck
+
+      - name: Add Windows GNU target
+        run: rustup target add x86_64-pc-windows-gnu
+
+      - name: Run workspace unit & integration tests
+        run: cargo test --workspace
+
+      - name: Build release binaries (Linux + Windows PE)
+        run: |
+          cargo build --release -p turnbuckle-server -p turnbuckle-agent -p turnbuckle-tray
+          cargo build --release --target x86_64-pc-windows-gnu -p turnbuckle-agent -p turnbuckle-tray
+
+  web-ui:
+    name: Web UI Typecheck & Production Build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install & audit web dependencies
+        working-directory: web
+        run: |
+          npm ci
+          npm audit --audit-level=high
+
+      - name: Typecheck & build Web SPA
+        working-directory: web
+        run: npm run build
+
+  shell-scripts:
+    name: Installer & Packaging Script Syntax Check
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate bash syntax
+        run: |
+          bash -n install.sh
+          bash -n uninstall.sh
+          bash -n docker-entrypoint.sh
+          bash -n packaging/linux/install-agent.sh
+          bash -n packaging/macos/build-pkg.sh

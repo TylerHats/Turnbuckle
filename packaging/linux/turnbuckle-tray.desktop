@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Turnbuckle VPN
+Comment=Enterprise WireGuard VPN Tray
+Exec=/usr/local/bin/turnbuckle-tray
+Icon=turnbuckle
+Terminal=false
+Categories=Network;Security;
+X-GNOME-Autostart-enabled=true

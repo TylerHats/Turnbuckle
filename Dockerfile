@@ -1,0 +1,53 @@
+# Stage 1: Build Web SPA
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS web-builder
+WORKDIR /build/web
+COPY web/package*.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
+# Stage 2: Build Rust Control Plane
+FROM rust:1-bookworm AS rust-builder
+WORKDIR /build
+RUN apt-get update && apt-get install -y --no-install-recommends pkg-config libssl-dev && rm -rf /var/lib/apt/lists/*
+COPY Cargo.toml Cargo.lock ./
+COPY branding/ ./branding/
+COPY crates/ ./crates/
+RUN cargo build --release -p turnbuckle-server
+
+# Stage 3: Hardened Runtime Image
+FROM debian:trixie-slim
+ARG TURNBUCKLE_GIT_COMMIT=dev
+LABEL org.opencontainers.image.source="https://github.com/TylerHats/Turnbuckle" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later" \
+      org.opencontainers.image.revision="${TURNBUCKLE_GIT_COMMIT}"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl gosu tini wireguard-tools \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd -g 1000 turnbuckle \
+    && useradd -u 1000 -g 1000 -m -s /usr/sbin/nologin turnbuckle
+
+WORKDIR /app
+COPY --from=rust-builder /build/target/release/turnbuckle-server /usr/local/bin/turnbuckle-server
+COPY --from=web-builder /build/web/dist /app/web/dist
+COPY branding/ /app/branding-defaults/
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+RUN chmod +x /usr/local/bin/docker-entrypoint.sh \
+    && mkdir -p /app/data /app/branding \
+    && chown -R 1000:1000 /app
+
+ENV TURNBUCKLE_BIND=0.0.0.0 \
+    TURNBUCKLE_PORT=8080 \
+    TURNBUCKLE_DATA_DIR=/app/data \
+    TURNBUCKLE_BRANDING_DIR=/app/branding \
+    TURNBUCKLE_WEB_DIR=/app/web/dist
+
+EXPOSE 8080/tcp 3478/udp 3478/tcp 5349/tcp
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8080/api/health || exit 1
+
+VOLUME ["/app/data", "/app/branding"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]
+CMD ["/usr/local/bin/turnbuckle-server"]
