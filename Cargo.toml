@@ -73,7 +73,7 @@ dirs = "7.0"
 sysinfo = "0.40"
 url = { version = "2.5", features = ["serde"] }
 regex = "1.11"
-cron = "0.13"
+cron = "0.17"
 rust-embed = "8.5"
 mime_guess = "2.0"
 
