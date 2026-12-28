@@ -37,7 +37,7 @@ pub struct AgentStateConfig {
 impl Default for AgentStateConfig {
     fn default() -> Self {
         let kp = generate_wireguard_keypair();
-        let host = sysinfo::System::host_name().unwrap_or_else(|| "turnbuckle-endpoint".to_string());
+        let host = sysinfo::System::host_name().unwrap_or_else(|_| "turnbuckle-endpoint".to_string());
         Self {
             server_url: "http://127.0.0.1:8080".to_string(),
             device_id: None,
