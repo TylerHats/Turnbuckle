@@ -169,7 +169,7 @@ fn send_os_notification(app_name: &str, title: &str, body: &str) {
 #[cfg(target_os = "linux")]
 mod linux_tray {
     use super::*;
-    use ksni::{menu::{StandardItem, SubMenu}, MenuItem, Tray, TrayMethods};
+    use ksni::{menu::{StandardItem, Submenu}, MenuItem, Tray, TrayMethods};
 
     pub struct TbTray {
         pub state_dir: PathBuf,
@@ -235,7 +235,7 @@ mod linux_tray {
                 if s.tunnel_up {
                     items.push(StandardItem {
                         label: "Disconnect".to_string(),
-                        activate: Box::new(|this: &mut Self| {
+                        activate: Box::new(|this: &mut Self, _| {
                             let sd = this.state_dir.clone();
                             this.rt.spawn(async move {
                                 let _ = send_ipc(&sd, AgentIpcRequest::Disconnect).await;
@@ -246,7 +246,7 @@ mod linux_tray {
                 } else {
                     items.push(StandardItem {
                         label: "Connect".to_string(),
-                        activate: Box::new(|this: &mut Self| {
+                        activate: Box::new(|this: &mut Self, _| {
                             let sd = this.state_dir.clone();
                             this.rt.spawn(async move {
                                 let _ = send_ipc(&sd, AgentIpcRequest::Connect).await;
@@ -258,7 +258,7 @@ mod linux_tray {
 
                 items.push(StandardItem {
                     label: "Sign In / Re-Authenticate".to_string(),
-                    activate: Box::new(|this: &mut Self| {
+                    activate: Box::new(|this: &mut Self, _| {
                         let sd = this.state_dir.clone();
                         this.rt.spawn(async move {
                             let _ = send_ipc(&sd, AgentIpcRequest::StartLogin { tenant_slug: None }).await;
@@ -275,7 +275,7 @@ mod linux_tray {
                             let tid = t.tenant_id;
                             StandardItem {
                                 label: if t.active { format!("● {}", t.tenant_name) } else { t.tenant_name.clone() },
-                                activate: Box::new(move |this: &mut Self| {
+                                activate: Box::new(move |this: &mut Self, _| {
                                     let sd = this.state_dir.clone();
                                     this.rt.spawn(async move {
                                         let _ = send_ipc(&sd, AgentIpcRequest::SwitchTenant { tenant_id: tid }).await;
@@ -285,7 +285,7 @@ mod linux_tray {
                             }.into()
                         })
                         .collect();
-                    items.push(SubMenu {
+                    items.push(Submenu {
                         label: "Switch Tenant".to_string(),
                         submenu: sub,
                         ..Default::default()
@@ -295,7 +295,7 @@ mod linux_tray {
                 if s.branding.tray_design.show_exit_nodes && !s.available_exit_nodes.is_empty() {
                     let mut sub: Vec<MenuItem<Self>> = vec![StandardItem {
                         label: if s.selected_exit_node_id.is_none() { "● None (Direct Internet)".to_string() } else { "None (Direct Internet)".to_string() },
-                        activate: Box::new(|this: &mut Self| {
+                        activate: Box::new(|this: &mut Self, _| {
                             let sd = this.state_dir.clone();
                             this.rt.spawn(async move {
                                 let _ = send_ipc(&sd, AgentIpcRequest::SelectExitNode { device_id: None }).await;
@@ -308,7 +308,7 @@ mod linux_tray {
                         let sel = s.selected_exit_node_id == Some(eid);
                         sub.push(StandardItem {
                             label: if sel { format!("● {}", ex.name) } else { ex.name.clone() },
-                            activate: Box::new(move |this: &mut Self| {
+                            activate: Box::new(move |this: &mut Self, _| {
                                 let sd = this.state_dir.clone();
                                 this.rt.spawn(async move {
                                     let _ = send_ipc(&sd, AgentIpcRequest::SelectExitNode { device_id: Some(eid) }).await;
@@ -317,7 +317,7 @@ mod linux_tray {
                             ..Default::default()
                         }.into());
                     }
-                    items.push(SubMenu {
+                    items.push(Submenu {
                         label: "Exit Node (Internet Redirect)".to_string(),
                         submenu: sub,
                         ..Default::default()
@@ -328,7 +328,7 @@ mod linux_tray {
                     let portal_url = s.server_url.clone();
                     items.push(StandardItem {
                         label: format!("Open {} Portal", s.branding.app_name),
-                        activate: Box::new(move |_| open_url_in_browser(&portal_url)),
+                        activate: Box::new(move |_, _| open_url_in_browser(&portal_url)),
                         ..Default::default()
                     }.into());
                 }
@@ -336,7 +336,7 @@ mod linux_tray {
                     let link_url = link.url.clone();
                     items.push(StandardItem {
                         label: link.label.clone(),
-                        activate: Box::new(move |_| open_url_in_browser(&link_url)),
+                        activate: Box::new(move |_, _| open_url_in_browser(&link_url)),
                         ..Default::default()
                     }.into());
                 }
@@ -351,7 +351,7 @@ mod linux_tray {
             items.push(MenuItem::Separator);
             items.push(StandardItem {
                 label: "Quit Tray".to_string(),
-                activate: Box::new(|_| std::process::exit(0)),
+                activate: Box::new(|_, _| std::process::exit(0)),
                 ..Default::default()
             }.into());
             items

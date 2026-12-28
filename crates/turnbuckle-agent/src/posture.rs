@@ -6,18 +6,20 @@ use sysinfo::System;
 use turnbuckle_proto::PostureReport;
 
 pub fn collect_posture_report() -> PostureReport {
-    let mut sys = System::new_all();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-
     let os = std::env::consts::OS.to_string();
-    let os_version = System::long_os_version().unwrap_or_else(|| os.clone());
-    let kernel_version = System::kernel_version();
+    let os_version = System::long_os_version().unwrap_or_else(|_| os.clone());
+    let kernel_version = System::kernel_version().ok();
 
-    let mut procs: Vec<String> = sys
-        .processes()
-        .values()
-        .map(|p| p.name().to_string_lossy().to_string())
-        .collect();
+    let mut procs: Vec<String> = match System::new_all() {
+        Ok(mut sys) => {
+            sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+            sys.processes()
+                .values()
+                .map(|p| p.name().to_string_lossy().to_string())
+                .collect()
+        }
+        Err(_) => Vec::new(),
+    };
     procs.sort();
     procs.dedup();
     procs.truncate(200);

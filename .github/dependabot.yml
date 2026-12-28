@@ -17,6 +17,8 @@ updates:
         versions: [">= 0.11.0"]
       - dependency-name: "hkdf"
         versions: [">= 0.13.0"]
+      - dependency-name: "sha1"
+        versions: [">= 0.11.0"]
       # axum 0.7 workspace; axum-extra 0.10+ pulls duplicate axum 0.8
       - dependency-name: "axum-extra"
         versions: [">= 0.10.0"]
