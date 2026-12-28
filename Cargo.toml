@@ -66,7 +66,7 @@ ring = "0.17"
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 flate2 = "1.0"
 tar = "0.4"
-qrcode = "0.14"
+qrcode = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "ico"] }
 clap = { version = "4.5", features = ["derive", "env"] }
 dirs = "5.0"
