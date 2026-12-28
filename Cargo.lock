@@ -4217,7 +4217,7 @@ name = "turnbuckle-agent"
 version = "1.0.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "clap",
  "dirs",
@@ -4247,7 +4247,7 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "argon2 0.5.3",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "hex",
  "hkdf 0.12.4",
@@ -4299,7 +4299,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "futures-util",
@@ -4328,7 +4328,7 @@ dependencies = [
  "anyhow",
  "axum",
  "axum-extra",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "clap",
