@@ -71,7 +71,7 @@ impl RelayManager {
             active_config: RwLock::new(initial_cfg),
             shutdown_tx: RwLock::new(None),
             tls_cert_pem: RwLock::new(cert.cert.pem().into_bytes()),
-            tls_key_pem: RwLock::new(cert.key_pair.serialize_pem().into_bytes()),
+            tls_key_pem: RwLock::new(cert.signing_key.serialize_pem().into_bytes()),
             wss_hub: WssRelayHub::new(oracle),
         })
     }

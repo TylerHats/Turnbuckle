@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import yaml from 'js-yaml';
+import * as yaml from 'js-yaml';
 
 export type EditorViewMode = 'visual' | 'yaml' | 'json';
 

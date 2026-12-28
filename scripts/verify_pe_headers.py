@@ -11,6 +11,7 @@ ALLOWED_SYSTEM_DLLS = {
     "bcrypt.dll",
     "bcryptprimitives.dll",
     "cfgmgr32.dll",
+    "combase.dll",
     "comctl32.dll",
     "crypt32.dll",
     "dnsapi.dll",
