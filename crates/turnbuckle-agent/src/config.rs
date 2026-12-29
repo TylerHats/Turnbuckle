@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use turnbuckle_crypto::{generate_wireguard_keypair, random_token_urlsafe};
-use turnbuckle_proto::{BrandingConfig, RelayNetworkConfig, ThemeMode};
+use turnbuckle_proto::{BrandingConfig, LocalIpcConfig, RelayNetworkConfig, ThemeMode};
 
 const TRAILER_MAGIC: &[u8] = b"\nTURNBUCKLE_CONFIG_V1:";
 
@@ -32,6 +32,8 @@ pub struct AgentStateConfig {
     pub user_email: Option<String>,
     pub branding: BrandingConfig,
     pub network_config: RelayNetworkConfig,
+    pub local_ipc: LocalIpcConfig,
+    pub advertised_routes: Vec<String>,
 }
 
 impl Default for AgentStateConfig {
@@ -49,6 +51,8 @@ impl Default for AgentStateConfig {
             user_email: None,
             branding: BrandingConfig::default(),
             network_config: RelayNetworkConfig::default(),
+            local_ipc: LocalIpcConfig::default(),
+            advertised_routes: vec![],
         }
     }
 }
@@ -137,15 +141,51 @@ pub fn load_or_init_state(state_dir: &Path) -> Result<AgentStateConfig> {
     Ok(cfg)
 }
 
+fn write_secret_file(path: &Path, content: &str) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    #[cfg(windows)]
+    apply_windows_secret_dacl(path);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn apply_windows_secret_dacl(path: &Path) {
+    // Restrict secret files (`agent-state.json`, `ipc.json`) to SYSTEM and Built-in Administrators only.
+    let path_str = path.to_string_lossy();
+    let _ = std::process::Command::new("icacls")
+        .args([
+            path_str.as_ref(),
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:F",
+            "*S-1-5-32-544:F",
+        ])
+        .output();
+}
+
 pub fn save_state(state_dir: &Path, cfg: &AgentStateConfig) -> Result<()> {
     fs::create_dir_all(state_dir)?;
-    let cfg_path = state_dir.join("agent-state.json");
-    fs::write(&cfg_path, serde_json::to_string_pretty(cfg)?)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600));
+        let _ = fs::set_permissions(state_dir, fs::Permissions::from_mode(0o700));
     }
+    let cfg_path = state_dir.join("agent-state.json");
+    write_secret_file(&cfg_path, &serde_json::to_string_pretty(cfg)?)?;
     Ok(())
 }
 
@@ -154,11 +194,6 @@ pub fn write_ipc_info(state_dir: &Path, port: u16) -> Result<String> {
     let token = random_token_urlsafe(24);
     let info = IpcConnectionFile { port, token: token.clone() };
     let path = state_dir.join("ipc.json");
-    fs::write(&path, serde_json::to_string_pretty(&info)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
-    }
+    write_secret_file(&path, &serde_json::to_string_pretty(&info)?)?;
     Ok(token)
 }

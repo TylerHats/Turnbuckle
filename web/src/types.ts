@@ -46,6 +46,23 @@ export interface RelayNetworkConfig {
   revision: number;
 }
 
+export interface LocalIpcConfig {
+  enabled: boolean;
+  pipe_name: string;
+  socket_path: string;
+  allowed_groups: string[];
+  unix_group: string;
+  allow_check_target: boolean;
+  max_clients: number;
+  revision: number;
+}
+
+export interface ProxySettings {
+  public_url: string;
+  trusted_proxies: string[];
+  behind_reverse_proxy: boolean;
+}
+
 export interface UserRecord {
   id: string;
   email: string;
@@ -79,6 +96,7 @@ export interface TenantModuleFlags {
   standard_wg_config_export: boolean;
   audit_logs_siem_alerts: boolean;
   self_service_password_reset: boolean;
+  local_ipc_allowed?: boolean;
 }
 
 export interface SessionAuthPolicy {

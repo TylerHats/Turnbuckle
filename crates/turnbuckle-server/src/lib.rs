@@ -84,11 +84,16 @@ pub async fn build_app_state(cfg: &ServerConfig) -> anyhow::Result<AppState> {
             if t.is_empty() { random_token_urlsafe(24) } else { t }
         } else {
             let t = random_token_urlsafe(24);
-            let _ = std::fs::write(&tok_path, &t);
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tok_path, std::fs::Permissions::from_mode(0o600));
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut f) = opts.open(&tok_path) {
+                let _ = f.write_all(t.as_bytes());
             }
             t
         };
@@ -118,8 +123,12 @@ pub async fn build_app_state(cfg: &ServerConfig) -> anyhow::Result<AppState> {
         oobe_lock: Arc::new(Mutex::new(())),
         oobe_bootstrap_token: Arc::new(RwLock::new(bootstrap_token)),
         proxy_settings: Arc::new(RwLock::new(ProxySettings::default())),
+        parsed_trusted_proxies: Arc::new(RwLock::new(Vec::new())),
         branding: Arc::new(RwLock::new(BrandingConfig::default())),
+        local_ipc: Arc::new(RwLock::new(turnbuckle_proto::LocalIpcConfig::default())),
         download_semaphore: Arc::new(Semaphore::new(safety.global_max_concurrent_streams.max(4))),
+        spent_altcha: Arc::new(RwLock::new(HashMap::new())),
+        totp_last_step: Arc::new(RwLock::new(HashMap::new())),
         pending_oidc: Arc::new(RwLock::new(HashMap::new())),
         pending_totp: Arc::new(RwLock::new(HashMap::new())),
         pending_webauthn_reg: Arc::new(RwLock::new(HashMap::new())),
@@ -183,6 +192,7 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/agent/enroll", post(agent::enroll_device))
         .route("/agent/switch-tenant", post(agent::switch_device_tenant))
         .route("/agent/rotate-key", post(agent::rotate_device_key))
+        .route("/agent/ota/:os/:arch", get(agent::download_agent_ota))
         // Public & pre-keyed downloads
         .route("/public/download/meta", get(downloads::get_public_download_meta))
         .route("/public/download/pow-challenge", get(downloads::get_pow_challenge))
@@ -220,6 +230,7 @@ pub fn build_router(state: AppState, web_dir: PathBuf) -> Router {
         .route("/admin/overview", get(admin::get_system_overview))
         .route("/admin/proxy", put(admin::update_proxy_settings))
         .route("/admin/relay", put(admin::update_relay_settings))
+        .route("/admin/local-ipc", put(admin::update_local_ipc_settings))
         .route("/admin/relay/self-test", post(admin::run_relay_self_tests))
         .route("/admin/download-safety", put(admin::update_download_safety))
         .route("/admin/branding", put(admin::update_branding_settings))
@@ -370,10 +381,46 @@ pub fn spawn_background_workers(state: AppState) {
             tick.tick().await;
             let now = Utc::now();
 
-            // Check VPN sessions
+            // Prune expired ephemeral auth/download/ALTCHA maps to bound memory usage
+            {
+                st1.spent_altcha.write().await.retain(|_, exp| *exp > now);
+                st1.pending_oidc.write().await.retain(|_, v| v.expires_at > now);
+                st1.pending_totp.write().await.retain(|_, v| v.expires_at > now);
+                st1.pending_webauthn_reg.write().await.retain(|_, v| v.expires_at > now);
+                st1.pending_webauthn_auth.write().await.retain(|_, v| v.expires_at > now);
+                st1.pending_download_tickets.write().await.retain(|_, v| v.expires_at > now);
+                st1.pending_adoption_tokens.write().await.retain(|_, v| v.expires_at > now);
+            }
+
+            // Recompile peer maps for tenants whose temporary cross-tenant bridges recently expired
+            if let Ok(bridges) = st1.db.list_bridges().await {
+                let mut touched = std::collections::HashSet::new();
+                for b in bridges {
+                    if let Some(exp) = b.expires_at {
+                        let age_secs = (now - exp).num_seconds();
+                        if (0..=60).contains(&age_secs) {
+                            touched.insert(b.src_tenant_id);
+                            touched.insert(b.dst_tenant_id);
+                        }
+                    }
+                }
+                for tid in touched {
+                    peermap::push_tenant_peer_maps(&st1, &tid).await;
+                }
+            }
+
+            // Check VPN sessions (using cached tenant map to avoid N+1 DB lookups)
+            let tenant_map: std::collections::HashMap<String, turnbuckle_db::TenantRecord> = st1
+                .db
+                .list_tenants()
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|t| (t.id.clone(), t))
+                .collect();
             if let Ok(sessions) = st1.db.list_active_vpn_sessions().await {
                 for sess in sessions {
-                    let Ok(Some(tenant)) = st1.db.get_tenant(&sess.tenant_id).await else {
+                    let Some(tenant) = tenant_map.get(&sess.tenant_id) else {
                         continue;
                     };
                     if tenant.session_policy.mode == SessionAuthMode::AlwaysOn {
@@ -1025,5 +1072,23 @@ mod tests {
         assert!(zt_pm.peers.is_empty(), "static WG peer must be filtered by default-deny Zero-Trust ACLs");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_xff_right_to_left_prevents_loopback_spoofing() {
+        let trusted: Vec<ipnet::IpNet> = vec!["127.0.0.1/32".parse().unwrap()];
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-forwarded-for", "127.0.0.1, 203.0.113.5".parse().unwrap());
+        let peer: std::net::SocketAddr = "127.0.0.1:45678".parse().unwrap();
+        let info = crate::middleware::extract_client_info(Some(peer), &headers, &trusted);
+        assert_eq!(info.ip.to_string(), "203.0.113.5");
+    }
+
+    #[test]
+    fn test_validate_os_arch_blocks_traversal() {
+        assert_eq!(crate::state::validate_os_arch("linux", "amd64"), Ok(("linux", "amd64")));
+        assert_eq!(crate::state::validate_os_arch("windows", "x86_64"), Ok(("windows", "amd64")));
+        assert!(crate::state::validate_os_arch("../etc", "amd64").is_err());
+        assert!(crate::state::validate_os_arch("linux", "amd64;id").is_err());
     }
 }

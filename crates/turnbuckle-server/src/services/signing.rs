@@ -49,14 +49,8 @@ pub fn validate_custom_header_name(name: &str) -> bool {
 }
 
 pub fn validate_signing_url(raw: &str, allow_loopback: bool) -> Result<String> {
-    let parsed = url::Url::parse(raw.trim()).context("invalid signing URL")?;
-    if parsed.scheme() != "http" && parsed.scheme() != "https" {
-        bail!("Signing endpoint must use http:// or https://");
-    }
-    let host = parsed.host_str().unwrap_or("");
-    if !allow_loopback && (host == "localhost" || host == "127.0.0.1" || host == "::1") {
-        bail!("Loopback signing URLs are disabled unless allow_loopback is enabled.");
-    }
+    let parsed = crate::state::validate_outbound_url(raw, allow_loopback, true)
+        .map_err(|e| anyhow::anyhow!(e))?;
     Ok(parsed.to_string().trim_end_matches('/').to_string())
 }
 

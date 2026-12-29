@@ -9,6 +9,11 @@ ExecStart=/usr/local/bin/turnbuckle-agent service
 Restart=always
 RestartSec=3
 Environment=TURNBUCKLE_AGENT_DIR=/var/lib/turnbuckle
+RuntimeDirectory=turnbuckle
+RuntimeDirectoryMode=0755
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
 
 [Install]
 WantedBy=multi-user.target

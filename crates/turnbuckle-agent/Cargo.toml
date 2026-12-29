@@ -27,3 +27,16 @@ futures-util.workspace = true
 turnbuckle-proto = { path = "../turnbuckle-proto" }
 turnbuckle-crypto = { path = "../turnbuckle-crypto" }
 turnbuckle-relay = { path = "../turnbuckle-relay" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Memory",
+    "Win32_System_Services",
+    "Win32_UI_Shell",
+] }

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Download, ShieldCheck, ArrowLeft, Cpu, CheckCircle2, Sparkles, Copy, Check
 } from 'lucide-react';
@@ -6,6 +6,7 @@ import { apiFetch, solveAltchaPow } from '../api';
 
 interface Props {
   prekeyedToken?: string;
+  backLabel?: string;
   onBackToLogin?: () => void;
 }
 
@@ -100,21 +101,73 @@ async function detectClientTarget(): Promise<TargetKey | null> {
   return null;
 }
 
-export const PublicDownloadPage: React.FC<Props> = ({ prekeyedToken, onBackToLogin }) => {
+export const PublicDownloadPage: React.FC<Props> = ({ prekeyedToken, backLabel = 'Sign In', onBackToLogin }) => {
   const [meta, setMeta] = useState<DownloadMeta | null>(null);
   const [pin, setPin] = useState('');
   const [busyOs, setBusyOs] = useState<string | null>(null);
   const [detectedKey, setDetectedKey] = useState<TargetKey | null>(null);
   const [downloadedTarget, setDownloadedTarget] = useState<TargetKey | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
+  const [turnstileToken, setTurnstileToken] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const turnstileRef = useRef<HTMLDivElement | null>(null);
+  const turnstileWidgetIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     apiFetch<DownloadMeta>('/public/download/meta')
       .then(setMeta)
       .catch((e) => setError(e.message));
     detectClientTarget().then(setDetectedKey);
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
   }, []);
+
+  useEffect(() => {
+    if (prekeyedToken || !meta?.require_turnstile || !meta.turnstile_site_key || !turnstileRef.current) {
+      return;
+    }
+    let cancelled = false;
+    const renderWidget = () => {
+      const ts = (window as any).turnstile;
+      if (cancelled || !ts || !turnstileRef.current) return;
+      if (turnstileWidgetIdRef.current !== null) {
+        try { ts.remove(turnstileWidgetIdRef.current); } catch { /* noop */ }
+        turnstileWidgetIdRef.current = null;
+      }
+      turnstileWidgetIdRef.current = ts.render(turnstileRef.current, {
+        sitekey: meta.turnstile_site_key,
+        callback: (tok: string) => setTurnstileToken(tok),
+        'expired-callback': () => setTurnstileToken(''),
+        'error-callback': () => setTurnstileToken('')
+      });
+    };
+    const existing = document.querySelector('script[data-tb-turnstile="1"]') as HTMLScriptElement | null;
+    if ((window as any).turnstile) {
+      renderWidget();
+    } else if (existing) {
+      existing.addEventListener('load', renderWidget, { once: true });
+    } else {
+      const script = document.createElement('script');
+      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      script.async = true;
+      script.defer = true;
+      script.dataset.tbTurnstile = '1';
+      script.addEventListener('load', renderWidget, { once: true });
+      document.head.appendChild(script);
+    }
+    return () => {
+      cancelled = true;
+      const ts = (window as any).turnstile;
+      if (ts && turnstileWidgetIdRef.current !== null) {
+        try { ts.remove(turnstileWidgetIdRef.current); } catch { /* noop */ }
+        turnstileWidgetIdRef.current = null;
+      }
+    };
+  }, [prekeyedToken, meta?.require_turnstile, meta?.turnstile_site_key]);
 
   const orderedTargets = React.useMemo(() => {
     if (!detectedKey) return TARGETS;
@@ -123,14 +176,50 @@ export const PublicDownloadPage: React.FC<Props> = ({ prekeyedToken, onBackToLog
     return primary ? [primary, ...rest] : TARGETS;
   }, [detectedKey]);
 
+  async function downloadBlob(url: string, fallbackName: string) {
+    const resp = await fetch(url, { credentials: 'include' });
+    if (!resp.ok) {
+      const txt = await resp.text();
+      let msg = txt;
+      try {
+        const j = JSON.parse(txt);
+        msg = j?.message || j?.error || txt;
+      } catch {
+        // plain text error body
+      }
+      throw new Error(msg || `Download failed (HTTP ${resp.status})`);
+    }
+    const cd = resp.headers.get('content-disposition') || '';
+    const m = cd.match(/filename="([^"]+)"/i);
+    const filename = m?.[1] || fallbackName;
+    const blob = await resp.blob();
+    const objUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = objUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(objUrl);
+  }
+
   async function startDownload(t: DownloadTarget) {
     setError(null);
     setBusyOs(t.key);
     try {
       if (prekeyedToken) {
-        window.location.href = `/api/public/download/prekeyed/${encodeURIComponent(prekeyedToken)}/${t.os}/${t.arch}`;
+        await downloadBlob(
+          `/api/public/download/prekeyed/${encodeURIComponent(prekeyedToken)}/${t.os}/${t.arch}`,
+          `turnbuckle-agent-${t.os}-${t.arch}`
+        );
         setDownloadedTarget(t.key);
         return;
+      }
+      if (meta?.require_access_pin && !pin.trim()) {
+        throw new Error('Please enter the required Access PIN.');
+      }
+      if (meta?.require_turnstile && !turnstileToken) {
+        throw new Error('Please complete the human verification check before downloading.');
       }
       let altchaPayload = undefined;
       if (meta?.require_altcha_pow) {
@@ -141,10 +230,18 @@ export const PublicDownloadPage: React.FC<Props> = ({ prekeyedToken, onBackToLog
         method: 'POST',
         body: JSON.stringify({
           altcha: altchaPayload,
+          turnstile_token: meta?.require_turnstile ? turnstileToken : undefined,
           access_pin: meta?.require_access_pin ? pin : undefined
         })
       });
-      window.location.href = `/api/public/download/file/${t.os}/${t.arch}?ticket=${encodeURIComponent(auth.ticket)}`;
+      await downloadBlob(
+        `/api/public/download/file/${t.os}/${t.arch}?ticket=${encodeURIComponent(auth.ticket)}`,
+        `turnbuckle-agent-${t.os}-${t.arch}`
+      );
+      if (meta?.require_turnstile && (window as any).turnstile && turnstileWidgetIdRef.current !== null) {
+        try { (window as any).turnstile.reset(turnstileWidgetIdRef.current); } catch { /* noop */ }
+        setTurnstileToken('');
+      }
       setDownloadedTarget(t.key);
     } catch (err: any) {
       setError(err.message);
@@ -173,8 +270,8 @@ export const PublicDownloadPage: React.FC<Props> = ({ prekeyedToken, onBackToLog
             </div>
           </div>
           {onBackToLogin && (
-            <button onClick={onBackToLogin} className="text-xs flex items-center gap-1 opacity-75 hover:opacity-100 whitespace-nowrap">
-              <ArrowLeft className="w-4 h-4" /> Sign In
+            <button type="button" onClick={onBackToLogin} className="text-xs flex items-center gap-1 opacity-75 hover:opacity-100 whitespace-nowrap">
+              <ArrowLeft className="w-4 h-4" /> {backLabel}
             </button>
           )}
         </div>
@@ -198,6 +295,10 @@ export const PublicDownloadPage: React.FC<Props> = ({ prekeyedToken, onBackToLog
                   placeholder="Enter access PIN"
                 />
               </div>
+            )}
+
+            {!prekeyedToken && meta?.require_turnstile && meta.turnstile_site_key && (
+              <div ref={turnstileRef} className="min-h-[65px]" />
             )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -251,8 +352,8 @@ export const PublicDownloadPage: React.FC<Props> = ({ prekeyedToken, onBackToLog
 
                     <button
                       onClick={() => startDownload(t)}
-                      disabled={busyOs === t.key}
-                      className="w-full py-2.5 px-3 rounded-lg tb-btn-primary text-sm font-medium flex items-center justify-center gap-2"
+                      disabled={busyOs !== null}
+                      className="w-full py-2.5 px-3 rounded-lg tb-btn-primary text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-60"
                     >
                       <Download className="w-4 h-4" />
                       {busyOs === t.key ? 'Preparing download...' : isDetected ? t.ctaLabel : `Download ${t.label}`}
@@ -315,7 +416,8 @@ export const PublicDownloadPage: React.FC<Props> = ({ prekeyedToken, onBackToLog
                         onClick={() => {
                           navigator.clipboard?.writeText(linuxInstallCmd);
                           setCopiedCmd(true);
-                          setTimeout(() => setCopiedCmd(false), 2000);
+                          if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+                          copyTimerRef.current = window.setTimeout(() => setCopiedCmd(false), 2000);
                         }}
                         className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center gap-1 shrink-0"
                       >

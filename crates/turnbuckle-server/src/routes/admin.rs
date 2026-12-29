@@ -116,10 +116,13 @@ pub async fn get_system_overview(
         siem_cfg.webhook_secret = "••••••••".to_string();
     }
 
+    let ipc_cfg = state.local_ipc.read().await.clone();
+
     Json(serde_json::json!({
         "version": state.version,
         "proxy": proxy,
         "relay": relay,
+        "ipc": ipc_cfg,
         "branding": branding,
         "download_safety": download_safety,
         "smtp": smtp_cfg,
@@ -137,6 +140,124 @@ pub async fn get_system_overview(
         }
     }))
     .into_response()
+}
+
+pub async fn update_local_ipc_settings(
+    State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    method: Method,
+    Json(mut cfg): Json<turnbuckle_proto::LocalIpcConfig>,
+) -> impl IntoResponse {
+    let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
+        Ok(a) => a,
+        Err(e) => return e.into_response(),
+    };
+    if !auth.has_system_perm(Permission::SystemSettingsWrite) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
+
+    // Validate configuration bounds & paths
+    cfg.pipe_name = cfg.pipe_name.trim().to_string();
+    if cfg.pipe_name.is_empty()
+        || !cfg.pipe_name.starts_with(r"\\.\pipe\")
+        || cfg.pipe_name.chars().any(|c| c.is_control())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "pipe_name must start with \\\\.\\pipe\\ and contain no control characters"})),
+        )
+            .into_response();
+    }
+    cfg.socket_path = cfg.socket_path.trim().to_string();
+    if cfg.socket_path.is_empty()
+        || !cfg.socket_path.starts_with('/')
+        || cfg.socket_path.contains("..")
+        || cfg.socket_path.chars().any(|c| c.is_control())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "socket_path must be an absolute path without '..'"})),
+        )
+            .into_response();
+    }
+    cfg.unix_group = cfg.unix_group.trim().to_string();
+    if cfg.unix_group.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"error": "unix_group must not contain whitespace or control characters"})),
+        )
+            .into_response();
+    }
+    cfg.allowed_groups = cfg
+        .allowed_groups
+        .into_iter()
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty() && !g.chars().any(|c| c.is_control()))
+        .collect();
+    if cfg.allowed_groups.is_empty() {
+        cfg.allowed_groups = vec!["Authenticated Users".to_string()];
+    }
+    cfg.max_clients = cfg.max_clients.clamp(1, 256);
+
+    let prev = state.local_ipc.read().await.clone();
+    cfg.revision = prev.revision.saturating_add(1);
+
+    if let Err(e) = state.db.set_setting("ipc_settings", &cfg).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+    }
+    *state.local_ipc.write().await = cfg.clone();
+
+    if let Ok(audit) = state
+        .db
+        .append_audit(
+            &state.vault,
+            None,
+            Some(&auth.user.id),
+            Some(&auth.user.email),
+            "ipc.config_updated",
+            "local_ipc",
+            Some("v1"),
+            &auth.client_ip,
+            &serde_json::json!({
+                "enabled": cfg.enabled,
+                "allow_check_target": cfg.allow_check_target,
+                "max_clients": cfg.max_clients,
+                "revision": cfg.revision
+            }),
+        )
+        .await
+    {
+        alerts::dispatch_audit_alert(state.clone(), audit);
+    }
+
+    // Push effective Local IPC configuration to every connected device (respecting tenant opt-out)
+    let tenants = state.db.list_tenants().await.unwrap_or_default();
+    let blocked_tenants: std::collections::HashSet<String> = tenants
+        .into_iter()
+        .filter(|t| !t.modules.local_ipc_allowed)
+        .map(|t| t.id)
+        .collect();
+    let online_ids: Vec<String> = state.hub.online_device_ids.read().await.iter().cloned().collect();
+    for dev_id in online_ids {
+        let mut eff = cfg.clone();
+        if eff.enabled {
+            if let Ok(Some(dev)) = state.db.get_device(&dev_id).await {
+                if blocked_tenants.contains(&dev.tenant_id) {
+                    eff.enabled = false;
+                }
+            }
+        }
+        state
+            .hub
+            .send_to_device(&dev_id, ControlWsMessage::LocalIpcConfigUpdate { ipc: eff })
+            .await;
+    }
+
+    Json(cfg).into_response()
 }
 
 pub async fn update_relay_settings(
@@ -196,8 +317,13 @@ pub async fn update_proxy_settings(
     if !auth.has_system_perm(Permission::SystemSettingsWrite) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
     let _ = state.db.set_setting("proxy_settings", &cfg).await;
+    let parsed = crate::state::parse_proxy_nets(&cfg.trusted_proxies);
     *state.proxy_settings.write().await = cfg.clone();
+    *state.parsed_trusted_proxies.write().await = parsed;
     Json(cfg).into_response()
 }
 
@@ -255,6 +381,16 @@ pub async fn update_branding_settings(
     };
     if !auth.has_system_perm(Permission::SystemBrandingManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    for link in &cfg.tray_design.custom_links {
+        let u = link.url.trim();
+        if u.chars().any(|c| c.is_control()) || !(u.starts_with("https://") || u.starts_with("http://")) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "custom_links URLs must use https:// or http://"})),
+            )
+                .into_response();
+        }
     }
     let prev = state.branding.read().await.clone();
     cfg.revision = prev.revision + 1;
@@ -463,6 +599,7 @@ pub async fn test_signing_sign_admin(
     connect: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     method: Method,
+    body: Option<Json<SigningSettings>>,
 ) -> impl IntoResponse {
     let auth = match authenticate_request(&state, &headers, peer_ip_opt(connect), true, &method).await {
         Ok(a) => a,
@@ -471,12 +608,24 @@ pub async fn test_signing_sign_admin(
     if !auth.has_system_perm(Permission::SystemSigningManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
-    let Ok(Some(cfg)) = state
+    let saved = state
         .db
         .get_setting_secret::<SigningSettings>(&state.vault, "signing_settings")
         .await
-    else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Signing API not configured"}))).into_response();
+        .ok()
+        .flatten();
+    let cfg = match (body, saved) {
+        (Some(Json(mut incoming)), Some(prev)) => {
+            if incoming.api_key.contains('•') || incoming.api_key.is_empty() {
+                incoming.api_key = prev.api_key;
+            }
+            incoming
+        }
+        (Some(Json(incoming)), None) => incoming,
+        (None, Some(prev)) => prev,
+        (None, None) => {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "Signing API not configured"}))).into_response();
+        }
     };
     // Try existing Windows slot if present, else return clear message
     let slots = state.db.list_agent_slots().await.unwrap_or_default();
@@ -988,6 +1137,9 @@ pub async fn check_updates_admin(
     if !auth.has_system_perm(Permission::SystemUpdatesManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
     let ch = body
         .as_ref()
         .and_then(|v| v.get("channel"))
@@ -1012,6 +1164,9 @@ pub async fn update_updater_settings(
     if !auth.has_system_perm(Permission::SystemUpdatesManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
     let _ = state.db.set_setting("updater_settings", &cfg).await;
     Json(cfg).into_response()
 }
@@ -1034,6 +1189,9 @@ pub async fn sync_updates_admin(
     };
     if !auth.has_system_perm(Permission::SystemUpdatesManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
     }
     let filter_os = req.as_ref().and_then(|r| r.os.as_deref());
     match updater::sync_release_slots_from_github(&state, filter_os).await {
@@ -1062,6 +1220,9 @@ pub async fn push_device_ota_admin(
     if !auth.has_system_perm(Permission::SystemUpdatesManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
     let mandatory = req.and_then(|r| r.mandatory).unwrap_or(true);
     match updater::push_device_ota_recovery(&state, &device_id, mandatory).await {
         Ok(_) => Json(serde_json::json!({ "ok": true })).into_response(),
@@ -1082,6 +1243,9 @@ pub async fn update_security_settings(
     };
     if !auth.has_system_perm(Permission::SystemSettingsWrite) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
+    }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
     }
     if cfg.metrics_token.contains('•') {
         if let Ok(Some(prev)) = state
@@ -1179,6 +1343,9 @@ pub async fn list_agent_slots_admin(
     if !auth.has_system_perm(Permission::SystemUpdatesManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
     Json(state.db.list_agent_slots().await.unwrap_or_default()).into_response()
 }
 
@@ -1197,6 +1364,14 @@ pub async fn upload_agent_slot_admin(
     if !auth.has_system_perm(Permission::SystemUpdatesManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
+    let Ok((clean_os, clean_arch)) = crate::state::validate_os_arch(&os, &arch) else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "unsupported_os_or_arch"}))).into_response();
+    };
+    let os = clean_os.to_string();
+    let arch = clean_arch.to_string();
     let mut version = state.version.clone();
     let mut channel = "stable".to_string();
     let mut file_bytes = None;
@@ -1249,6 +1424,14 @@ pub async fn rollback_agent_slot_admin(
     if !auth.has_system_perm(Permission::SystemUpdatesManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    if let Err(e) = require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
+    let Ok((clean_os, clean_arch)) = crate::state::validate_os_arch(&os, &arch) else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "unsupported_os_or_arch"}))).into_response();
+    };
+    let os = clean_os.to_string();
+    let arch = clean_arch.to_string();
     match updater::rollback_agent_slot(&state, &os, &arch, "stable").await {
         Ok(rec) => Json(rec).into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response(),

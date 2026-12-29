@@ -34,14 +34,16 @@ export function VisualOrCodeEditor<T>({
       internalUpdateRef.current = false;
       return;
     }
+    // Never overwrite in-progress invalid text when a parent component re-renders
+    if (parseError !== null) {
+      return;
+    }
     if (mode === 'yaml') {
       setCodeText(yaml.dump(value, { indent: 2, lineWidth: 100 }));
-      setParseError(null);
     } else if (mode === 'json') {
       setCodeText(JSON.stringify(value, null, 2));
-      setParseError(null);
     }
-  }, [mode, value]);
+  }, [mode, value, parseError]);
 
   const parseCodeText = (text: string, targetMode: 'yaml' | 'json'): T => {
     const parsed = (targetMode === 'yaml' ? yaml.load(text) : JSON.parse(text)) as T;

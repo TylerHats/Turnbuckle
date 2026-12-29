@@ -22,7 +22,7 @@ pub fn collect_posture_report() -> PostureReport {
     };
     procs.sort();
     procs.dedup();
-    procs.truncate(200);
+    procs.truncate(1024);
 
     let windows_build = detect_windows_build();
     let disk_encrypted = detect_disk_encryption();
@@ -99,6 +99,16 @@ fn detect_firewall() -> Option<bool> {
         }
         if let Ok(out) = Command::new("systemctl").args(["is-active", "firewalld"]).output() {
             if String::from_utf8_lossy(&out.stdout).trim() == "active" {
+                return Some(true);
+            }
+        }
+        if let Ok(out) = Command::new("systemctl").args(["is-active", "nftables"]).output() {
+            if String::from_utf8_lossy(&out.stdout).trim() == "active" {
+                return Some(true);
+            }
+        }
+        if let Ok(out) = Command::new("nft").args(["list", "ruleset"]).output() {
+            if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
                 return Some(true);
             }
         }

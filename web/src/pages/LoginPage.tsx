@@ -29,6 +29,9 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
   const deviceCode = searchParams.get('code');
 
   useEffect(() => {
+    if (window.location.pathname.startsWith('/reset-password') && new URLSearchParams(window.location.search).has('token')) {
+      window.history.replaceState({}, '', '/reset-password');
+    }
     const oidcErr = new URLSearchParams(window.location.search).get('oidc_error');
     if (oidcErr) {
       setError(`Single Sign-On error: ${oidcErr}`);
@@ -123,8 +126,8 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
           <form onSubmit={handlePasswordResetConfirm} className="space-y-4">
             <p className="text-sm opacity-80">Choose a new password for this account. Any active sessions will be signed out.</p>
             <div>
-              <label className="block text-xs font-medium mb-1">New Password</label>
-              <input className="tb-input" type="password" required minLength={8} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+              <label htmlFor="reset-new-password" className="block text-xs font-medium mb-1">New Password</label>
+              <input id="reset-new-password" className="tb-input" type="password" autoComplete="new-password" required minLength={8} value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
             </div>
             <button type="submit" className="w-full py-2.5 rounded-lg tb-btn-primary font-semibold text-sm">
               Update Password
@@ -133,17 +136,17 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
         ) : !resetMode ? (
           <form onSubmit={handleLogin} className="space-y-4">
             <div>
-              <label className="block text-xs font-medium mb-1">Email</label>
-              <input className="tb-input" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
+              <label htmlFor="login-email" className="block text-xs font-medium mb-1">Email</label>
+              <input id="login-email" className="tb-input" type="email" autoComplete="username" required value={email} onChange={(e) => setEmail(e.target.value)} />
             </div>
             <div>
-              <label className="block text-xs font-medium mb-1">Password</label>
-              <input className="tb-input" type="password" required value={password} onChange={(e) => setPassword(e.target.value)} />
+              <label htmlFor="login-password" className="block text-xs font-medium mb-1">Password</label>
+              <input id="login-password" className="tb-input" type="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} />
             </div>
             {needTotp && (
               <div>
-                <label className="block text-xs font-medium mb-1">Verification Code (Authenticator or Recovery)</label>
-                <input className="tb-input" autoFocus value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="6-digit code" />
+                <label htmlFor="login-totp" className="block text-xs font-medium mb-1">Verification Code (Authenticator or Recovery)</label>
+                <input id="login-totp" className="tb-input" autoComplete="one-time-code" autoFocus value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="6-digit code" />
               </div>
             )}
             <button type="submit" className="w-full py-2.5 rounded-lg tb-btn-primary font-semibold text-sm flex items-center justify-center gap-2">
@@ -153,8 +156,8 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
         ) : (
           <form onSubmit={handlePasswordReset} className="space-y-4">
             <div>
-              <label className="block text-xs font-medium mb-1">Account Email</label>
-              <input className="tb-input" type="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
+              <label htmlFor="reset-email" className="block text-xs font-medium mb-1">Account Email</label>
+              <input id="reset-email" className="tb-input" type="email" autoComplete="email" required value={email} onChange={(e) => setEmail(e.target.value)} />
             </div>
             <button type="submit" className="w-full py-2.5 rounded-lg tb-btn-primary font-semibold text-sm">
               Send Reset Link
@@ -162,36 +165,52 @@ export const LoginPage: React.FC<Props> = ({ branding, onSuccess, onGoDownloads 
           </form>
         )}
 
-        <div className="mt-4 space-y-2">
-          <button
-            type="button"
-            onClick={handlePasskey}
-            className="w-full py-2 rounded-lg border border-slate-500/30 text-sm font-medium flex items-center justify-center gap-2 hover:bg-slate-500/10"
-          >
-            <Fingerprint className="w-4 h-4 text-sky-400" /> Sign In with Passkey / Hardware Key
-          </button>
+        {!resetToken && !resetMode && (
+          <div className="mt-4 space-y-2">
+            <button
+              type="button"
+              onClick={handlePasskey}
+              className="w-full py-2 rounded-lg border border-slate-500/30 text-sm font-medium flex items-center justify-center gap-2 hover:bg-slate-500/10"
+            >
+              <Fingerprint className="w-4 h-4 text-sky-400" /> Sign In with Passkey / Hardware Key
+            </button>
 
-          {oidcProviders.map((p) => {
-            const ssoHref = deviceCode
-              ? `/api/auth/oidc/start?provider_id=${encodeURIComponent(p.id)}&device_user_code=${encodeURIComponent(deviceCode)}`
-              : `/api/auth/oidc/start?provider_id=${encodeURIComponent(p.id)}`;
-            return (
-              <a
-                key={p.id}
-                href={ssoHref}
-                className="w-full py-2 rounded-lg border border-sky-500/35 text-sm font-medium flex items-center justify-center gap-2 hover:bg-sky-500/10"
-              >
-                <KeyRound className="w-4 h-4 text-sky-400" /> Continue with {p.name}
-              </a>
-            );
-          })}
-        </div>
+            {oidcProviders.map((p) => {
+              const ssoHref = deviceCode
+                ? `/api/auth/oidc/start?provider_id=${encodeURIComponent(p.id)}&device_user_code=${encodeURIComponent(deviceCode)}`
+                : `/api/auth/oidc/start?provider_id=${encodeURIComponent(p.id)}`;
+              return (
+                <a
+                  key={p.id}
+                  href={ssoHref}
+                  className="w-full py-2 rounded-lg border border-sky-500/35 text-sm font-medium flex items-center justify-center gap-2 hover:bg-sky-500/10"
+                >
+                  <KeyRound className="w-4 h-4 text-sky-400" /> Continue with {p.name}
+                </a>
+              );
+            })}
+          </div>
+        )}
 
         <div className="mt-6 pt-4 border-t border-slate-500/20 flex items-center justify-between text-xs">
-          <button onClick={() => setResetMode(!resetMode)} className="opacity-75 hover:opacity-100 underline">
-            {resetMode ? 'Back to Sign In' : 'Forgot password?'}
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setStatusMsg(null);
+              if (resetToken) {
+                setResetToken(null);
+                setResetMode(false);
+                window.history.replaceState({}, '', '/');
+              } else {
+                setResetMode(!resetMode);
+              }
+            }}
+            className="opacity-75 hover:opacity-100 underline"
+          >
+            {resetToken || resetMode ? 'Back to Sign In' : 'Forgot password?'}
           </button>
-          <button onClick={onGoDownloads} className="text-sky-400 hover:underline flex items-center gap-1 font-medium">
+          <button type="button" onClick={onGoDownloads} className="text-sky-600 dark:text-sky-400 hover:underline flex items-center gap-1 font-medium">
             <Download className="w-3.5 h-3.5" /> Download Client
           </button>
         </div>

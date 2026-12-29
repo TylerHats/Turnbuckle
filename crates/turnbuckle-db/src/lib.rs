@@ -28,6 +28,8 @@ const SQLITE_MIGRATION_0002: &str = include_str!("../migrations/sqlite/0002_ente
 const POSTGRES_MIGRATION_0002: &str = include_str!("../migrations/postgres/0002_enterprise_hardening.sql");
 const SQLITE_MIGRATION_0003: &str = include_str!("../migrations/sqlite/0003_telemetry_and_tray.sql");
 const POSTGRES_MIGRATION_0003: &str = include_str!("../migrations/postgres/0003_telemetry_and_tray.sql");
+const SQLITE_MIGRATION_0004: &str = include_str!("../migrations/sqlite/0004_hardening_and_indexes.sql");
+const POSTGRES_MIGRATION_0004: &str = include_str!("../migrations/postgres/0004_hardening_and_indexes.sql");
 
 #[derive(Clone)]
 pub enum DbPool {
@@ -108,6 +110,8 @@ impl Database {
                 .context("parsing PostgreSQL DATABASE_URL")?;
             let pg = PgPoolOptions::new()
                 .max_connections(24)
+                .acquire_timeout(std::time::Duration::from_secs(10))
+                .idle_timeout(std::time::Duration::from_secs(300))
                 .connect_with(opts)
                 .await
                 .context("connecting to PostgreSQL")?;
@@ -120,7 +124,9 @@ impl Database {
                 .journal_mode(SqliteJournalMode::Wal)
                 .synchronous(SqliteSynchronous::Normal)
                 .foreign_keys(true)
-                .busy_timeout(std::time::Duration::from_secs(5));
+                .busy_timeout(std::time::Duration::from_secs(5))
+                .pragma("temp_store", "MEMORY")
+                .pragma("cache_size", "-16000");
             let sqlite = SqlitePoolOptions::new()
                 .max_connections(12)
                 .connect_with(opts)
@@ -151,7 +157,11 @@ impl Database {
                         sqlx::query(sqlx::AssertSqlSafe(trimmed.to_string())).execute(pool).await?;
                     }
                 }
-                for stmt in SQLITE_MIGRATION_0002.split(';').chain(SQLITE_MIGRATION_0003.split(';')) {
+                for stmt in SQLITE_MIGRATION_0002
+                    .split(';')
+                    .chain(SQLITE_MIGRATION_0003.split(';'))
+                    .chain(SQLITE_MIGRATION_0004.split(';'))
+                {
                     let trimmed = stmt.trim();
                     if !trimmed.is_empty() {
                         if let Err(e) = sqlx::query(sqlx::AssertSqlSafe(trimmed.to_string())).execute(pool).await {
@@ -169,6 +179,7 @@ impl Database {
                     .split(';')
                     .chain(POSTGRES_MIGRATION_0002.split(';'))
                     .chain(POSTGRES_MIGRATION_0003.split(';'))
+                    .chain(POSTGRES_MIGRATION_0004.split(';'))
                 {
                     let trimmed = stmt.trim();
                     if !trimmed.is_empty() {
@@ -241,9 +252,11 @@ impl Database {
                 if dest_path.exists() {
                     let _ = std::fs::remove_file(dest_path);
                 }
-                let escaped = dest_path.to_string_lossy().replace('\'', "''");
-                let sql = format!("VACUUM INTO '{escaped}'");
-                sqlx::query(sqlx::AssertSqlSafe(sql)).execute(pool).await?;
+                let dest = dest_path.to_string_lossy().to_string();
+                sqlx::query("VACUUM INTO ?")
+                    .bind(&dest)
+                    .execute(pool)
+                    .await?;
                 Ok(())
             }
             DbPool::Postgres(_) => {
@@ -995,34 +1008,35 @@ impl Database {
         let now = rec.created_at.to_rfc3339();
         let sql = if self.is_sqlite() {
             "INSERT INTO roles (id, tenant_id, name, description, permissions_json, is_builtin, created_at) VALUES (?, ?, ?, ?, ?, 0, ?) \
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description, permissions_json=excluded.permissions_json WHERE is_builtin = 0"
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, description=excluded.description, permissions_json=excluded.permissions_json WHERE is_builtin = 0 AND roles.tenant_id IS excluded.tenant_id"
         } else {
             "INSERT INTO roles (id, tenant_id, name, description, permissions_json, is_builtin, created_at) VALUES ($1, $2, $3, $4, $5, 0, $6) \
-             ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name, description=EXCLUDED.description, permissions_json=EXCLUDED.permissions_json WHERE roles.is_builtin = 0"
+             ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name, description=EXCLUDED.description, permissions_json=EXCLUDED.permissions_json WHERE roles.is_builtin = 0 AND roles.tenant_id IS NOT DISTINCT FROM EXCLUDED.tenant_id"
         };
-        match &self.pool {
-            DbPool::Sqlite(p) => {
-                sqlx::query(sql)
-                    .bind(&rec.id)
-                    .bind(&rec.tenant_id)
-                    .bind(&rec.name)
-                    .bind(&rec.description)
-                    .bind(&perms_json)
-                    .bind(&now)
-                    .execute(p)
-                    .await?;
-            }
-            DbPool::Postgres(p) => {
-                sqlx::query(sql)
-                    .bind(&rec.id)
-                    .bind(&rec.tenant_id)
-                    .bind(&rec.name)
-                    .bind(&rec.description)
-                    .bind(&perms_json)
-                    .bind(&now)
-                    .execute(p)
-                    .await?;
-            }
+        let affected = match &self.pool {
+            DbPool::Sqlite(p) => sqlx::query(sql)
+                .bind(&rec.id)
+                .bind(&rec.tenant_id)
+                .bind(&rec.name)
+                .bind(&rec.description)
+                .bind(&perms_json)
+                .bind(&now)
+                .execute(p)
+                .await?
+                .rows_affected(),
+            DbPool::Postgres(p) => sqlx::query(sql)
+                .bind(&rec.id)
+                .bind(&rec.tenant_id)
+                .bind(&rec.name)
+                .bind(&rec.description)
+                .bind(&perms_json)
+                .bind(&now)
+                .execute(p)
+                .await?
+                .rows_affected(),
+        };
+        if affected == 0 {
+            bail!("Role ID conflict or cannot modify builtin/other-tenant role");
         }
         Ok(rec)
     }
@@ -1393,36 +1407,24 @@ impl Database {
     }
 
     pub async fn consume_password_reset_token(&self, token_hash: &str) -> Result<Option<String>> {
-        let sql = "SELECT id, user_id, expires_at, consumed_at FROM password_reset_tokens WHERE token_hash = ?";
-        let found: Option<(String, String, String, Option<String>)> = match &self.pool {
-            DbPool::Sqlite(p) => sqlx::query(sql)
-                .bind(token_hash)
-                .fetch_optional(p)
-                .await?
-                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))),
-            DbPool::Postgres(p) => sqlx::query(pg_sql(sql))
-                .bind(token_hash)
-                .fetch_optional(p)
-                .await?
-                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))),
-        };
-        let Some((id, user_id, exp_str, consumed)) = found else {
-            return Ok(None);
-        };
-        if consumed.is_some() || parse_dt(&exp_str) < Utc::now() {
-            return Ok(None);
-        }
         let now = Utc::now().to_rfc3339();
-        let upd = "UPDATE password_reset_tokens SET consumed_at = ? WHERE id = ?";
+        let sql = "UPDATE password_reset_tokens SET consumed_at = ? WHERE token_hash = ? AND consumed_at IS NULL AND expires_at > ? RETURNING user_id";
         match &self.pool {
-            DbPool::Sqlite(p) => {
-                sqlx::query(upd).bind(&now).bind(&id).execute(p).await?;
-            }
-            DbPool::Postgres(p) => {
-                sqlx::query(pg_sql(upd)).bind(&now).bind(&id).execute(p).await?;
-            }
+            DbPool::Sqlite(p) => Ok(sqlx::query(sql)
+                .bind(&now)
+                .bind(token_hash)
+                .bind(&now)
+                .fetch_optional(p)
+                .await?
+                .map(|r| r.get(0))),
+            DbPool::Postgres(p) => Ok(sqlx::query(pg_sql(sql))
+                .bind(&now)
+                .bind(token_hash)
+                .bind(&now)
+                .fetch_optional(p)
+                .await?
+                .map(|r| r.get(0))),
         }
-        Ok(Some(user_id))
     }
 
     // =========================================================================
@@ -1685,6 +1687,51 @@ impl Database {
         Ok(())
     }
 
+    pub async fn revoke_enrollment_token_in_tenant(
+        &self,
+        tenant_id: &str,
+        token_id: &str,
+    ) -> Result<bool> {
+        let now = Utc::now().to_rfc3339();
+        let sql = "UPDATE enrollment_tokens SET revoked_at = ? WHERE id = ? AND tenant_id = ?";
+        let affected = match &self.pool {
+            DbPool::Sqlite(p) => sqlx::query(sql)
+                .bind(&now)
+                .bind(token_id)
+                .bind(tenant_id)
+                .execute(p)
+                .await?
+                .rows_affected(),
+            DbPool::Postgres(p) => sqlx::query(pg_sql(sql))
+                .bind(&now)
+                .bind(token_id)
+                .bind(tenant_id)
+                .execute(p)
+                .await?
+                .rows_affected(),
+        };
+        Ok(affected > 0)
+    }
+
+    pub async fn get_enrollment_token_by_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<EnrollmentTokenRecord>> {
+        let sql = "SELECT id, tenant_id, bound_user_id, label, token_hash, token_ciphertext_enc, max_uses, use_count, auto_approve, allow_escape, allow_exit, expires_at, revoked_at, created_by, created_at FROM enrollment_tokens WHERE token_hash = ?";
+        match &self.pool {
+            DbPool::Sqlite(p) => Ok(sqlx::query(sql)
+                .bind(token_hash)
+                .fetch_optional(p)
+                .await?
+                .map(|r| Self::map_token_sqlite(&r))),
+            DbPool::Postgres(p) => Ok(sqlx::query(pg_sql(sql))
+                .bind(token_hash)
+                .fetch_optional(p)
+                .await?
+                .map(|r| Self::map_token_pg(&r))),
+        }
+    }
+
     fn map_token_sqlite(r: &sqlx::sqlite::SqliteRow) -> EnrollmentTokenRecord {
         EnrollmentTokenRecord {
             id: r.get(0),
@@ -1731,16 +1778,28 @@ impl Database {
 
     pub async fn allocate_device_ip(&self, tenant_id: &str, tenant_cidr: &str) -> Result<String> {
         let net: Ipv4Net = tenant_cidr.parse().context("invalid tenant overlay CIDR")?;
-        let devices = self.list_devices_for_tenant(tenant_id).await?;
-        let static_cfgs = self.list_wg_static_configs(tenant_id).await?;
-        let mut used: HashSet<Ipv4Addr> = HashSet::new();
-        for d in devices {
-            if let Ok(ip) = d.overlay_ip.parse::<Ipv4Addr>() {
-                used.insert(ip);
-            }
-        }
-        for s in static_cfgs {
-            if let Ok(ip) = s.overlay_ip.parse::<Ipv4Addr>() {
+        let sql = "SELECT overlay_ip FROM devices WHERE tenant_id = ? UNION SELECT overlay_ip FROM wg_static_configs WHERE tenant_id = ?";
+        let ips: Vec<String> = match &self.pool {
+            DbPool::Sqlite(p) => sqlx::query(sql)
+                .bind(tenant_id)
+                .bind(tenant_id)
+                .fetch_all(p)
+                .await?
+                .into_iter()
+                .map(|r| r.get(0))
+                .collect(),
+            DbPool::Postgres(p) => sqlx::query(pg_sql(sql))
+                .bind(tenant_id)
+                .bind(tenant_id)
+                .fetch_all(p)
+                .await?
+                .into_iter()
+                .map(|r| r.get(0))
+                .collect(),
+        };
+        let mut used: HashSet<Ipv4Addr> = HashSet::with_capacity(ips.len());
+        for ip_str in ips {
+            if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
                 used.insert(ip);
             }
         }
@@ -1950,6 +2009,73 @@ impl Database {
         Ok(())
     }
 
+    pub async fn delete_device_in_tenant(&self, tenant_id: &str, device_id: &str) -> Result<bool> {
+        let sql = "DELETE FROM devices WHERE id = ? AND tenant_id = ?";
+        let affected = match &self.pool {
+            DbPool::Sqlite(p) => sqlx::query(sql)
+                .bind(device_id)
+                .bind(tenant_id)
+                .execute(p)
+                .await?
+                .rows_affected(),
+            DbPool::Postgres(p) => sqlx::query(pg_sql(sql))
+                .bind(device_id)
+                .bind(tenant_id)
+                .execute(p)
+                .await?
+                .rows_affected(),
+        };
+        Ok(affected > 0)
+    }
+
+    pub async fn move_device_tenant(
+        &self,
+        device_id: &str,
+        new_tenant_id: &str,
+        new_overlay_ip: &str,
+    ) -> Result<()> {
+        let sql = "UPDATE devices SET tenant_id = ?, overlay_ip = ?, selected_exit_node_id = NULL WHERE id = ?";
+        match &self.pool {
+            DbPool::Sqlite(p) => {
+                sqlx::query(sql)
+                    .bind(new_tenant_id)
+                    .bind(new_overlay_ip)
+                    .bind(device_id)
+                    .execute(p)
+                    .await?;
+            }
+            DbPool::Postgres(p) => {
+                sqlx::query(pg_sql(sql))
+                    .bind(new_tenant_id)
+                    .bind(new_overlay_ip)
+                    .bind(device_id)
+                    .execute(p)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn list_devices_by_owner(&self, user_id: &str) -> Result<Vec<DeviceRecord>> {
+        let sql = "SELECT id, tenant_id, owner_user_id, name, os, arch, agent_version, wg_public_key, overlay_ip, state, device_secret_hash, is_escape_endpoint, escape_priority, advertised_routes_json, is_exit_node, exit_priority, selected_exit_node_id, tags_json, last_seen_at, last_activity_at, last_endpoint, posture_json, posture_ok, created_at, key_rotated_at, last_rx_bytes, last_tx_bytes, last_handshake_age_secs, transport_mode, last_rtt_ms FROM devices WHERE owner_user_id = ? ORDER BY created_at ASC";
+        match &self.pool {
+            DbPool::Sqlite(p) => sqlx::query(sql)
+                .bind(user_id)
+                .fetch_all(p)
+                .await?
+                .into_iter()
+                .map(|r| Self::map_device_sqlite(&r))
+                .collect(),
+            DbPool::Postgres(p) => sqlx::query(pg_sql(sql))
+                .bind(user_id)
+                .fetch_all(p)
+                .await?
+                .into_iter()
+                .map(|r| Self::map_device_pg(&r))
+                .collect(),
+        }
+    }
+
     fn map_device_sqlite(r: &sqlx::sqlite::SqliteRow) -> Result<DeviceRecord> {
         let posture_raw: Option<String> = r.get(21);
         Ok(DeviceRecord {
@@ -2108,16 +2234,17 @@ impl Database {
         let hard_exp = sess.hard_expires_at.map(|d| d.to_rfc3339());
         let warned = sess.warned_at.map(|d| d.to_rfc3339());
         let rev = sess.revoked_at.map(|d| d.to_rfc3339());
-        // Revoke any prior active session for this device first
+        // Revoke any prior active session and insert the new one atomically in a transaction
         let revoke_old = "UPDATE vpn_sessions SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL AND id != ?";
         let ins = "INSERT INTO vpn_sessions (id, device_id, user_id, tenant_id, auth_method, mfa_verified, started_at, last_activity_at, idle_expires_at, hard_expires_at, warned_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         match &self.pool {
             DbPool::Sqlite(p) => {
+                let mut tx = p.begin().await?;
                 sqlx::query(revoke_old)
                     .bind(&started)
                     .bind(&sess.device_id)
                     .bind(&sess.id)
-                    .execute(p)
+                    .execute(&mut *tx)
                     .await?;
                 sqlx::query(ins)
                     .bind(&sess.id)
@@ -2132,15 +2259,17 @@ impl Database {
                     .bind(&hard_exp)
                     .bind(&warned)
                     .bind(&rev)
-                    .execute(p)
+                    .execute(&mut *tx)
                     .await?;
+                tx.commit().await?;
             }
             DbPool::Postgres(p) => {
+                let mut tx = p.begin().await?;
                 sqlx::query(pg_sql(revoke_old))
                     .bind(&started)
                     .bind(&sess.device_id)
                     .bind(&sess.id)
-                    .execute(p)
+                    .execute(&mut *tx)
                     .await?;
                 sqlx::query(pg_sql(ins))
                     .bind(&sess.id)
@@ -2155,8 +2284,9 @@ impl Database {
                     .bind(&hard_exp)
                     .bind(&warned)
                     .bind(&rev)
-                    .execute(p)
+                    .execute(&mut *tx)
                     .await?;
+                tx.commit().await?;
             }
         }
         Ok(())
@@ -2172,6 +2302,28 @@ impl Database {
                 .map(|r| Self::map_vpn_session_sqlite(&r))),
             DbPool::Postgres(p) => Ok(sqlx::query(pg_sql(sql))
                 .bind(device_id)
+                .fetch_optional(p)
+                .await?
+                .map(|r| Self::map_vpn_session_pg(&r))),
+        }
+    }
+
+    pub async fn get_active_vpn_session_for_tenant(
+        &self,
+        device_id: &str,
+        tenant_id: &str,
+    ) -> Result<Option<VpnSessionRecord>> {
+        let sql = "SELECT id, device_id, user_id, tenant_id, auth_method, mfa_verified, started_at, last_activity_at, idle_expires_at, hard_expires_at, warned_at, revoked_at FROM vpn_sessions WHERE device_id = ? AND tenant_id = ? AND revoked_at IS NULL ORDER BY started_at DESC LIMIT 1";
+        match &self.pool {
+            DbPool::Sqlite(p) => Ok(sqlx::query(sql)
+                .bind(device_id)
+                .bind(tenant_id)
+                .fetch_optional(p)
+                .await?
+                .map(|r| Self::map_vpn_session_sqlite(&r))),
+            DbPool::Postgres(p) => Ok(sqlx::query(pg_sql(sql))
+                .bind(device_id)
+                .bind(tenant_id)
                 .fetch_optional(p)
                 .await?
                 .map(|r| Self::map_vpn_session_pg(&r))),
@@ -2381,32 +2533,33 @@ impl Database {
         tenant_id: &str,
         auth_method: &str,
         mfa_verified: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mfa: i32 = if mfa_verified { 1 } else { 0 };
-        let sql = "UPDATE device_auth_requests SET state = 'approved', user_id = ?, tenant_id = ?, auth_method = ?, mfa_verified = ? WHERE id = ?";
-        match &self.pool {
-            DbPool::Sqlite(p) => {
-                sqlx::query(sql)
-                    .bind(user_id)
-                    .bind(tenant_id)
-                    .bind(auth_method)
-                    .bind(mfa)
-                    .bind(id)
-                    .execute(p)
-                    .await?;
-            }
-            DbPool::Postgres(p) => {
-                sqlx::query(pg_sql(sql))
-                    .bind(user_id)
-                    .bind(tenant_id)
-                    .bind(auth_method)
-                    .bind(mfa)
-                    .bind(id)
-                    .execute(p)
-                    .await?;
-            }
-        }
-        Ok(())
+        let now = Utc::now().to_rfc3339();
+        let sql = "UPDATE device_auth_requests SET state = 'approved', user_id = ?, tenant_id = ?, auth_method = ?, mfa_verified = ? WHERE id = ? AND state = 'pending' AND expires_at > ?";
+        let affected = match &self.pool {
+            DbPool::Sqlite(p) => sqlx::query(sql)
+                .bind(user_id)
+                .bind(tenant_id)
+                .bind(auth_method)
+                .bind(mfa)
+                .bind(id)
+                .bind(&now)
+                .execute(p)
+                .await?
+                .rows_affected(),
+            DbPool::Postgres(p) => sqlx::query(pg_sql(sql))
+                .bind(user_id)
+                .bind(tenant_id)
+                .bind(auth_method)
+                .bind(mfa)
+                .bind(id)
+                .bind(&now)
+                .execute(p)
+                .await?
+                .rows_affected(),
+        };
+        Ok(affected > 0)
     }
 
     // =========================================================================
@@ -2470,44 +2623,47 @@ impl Database {
         let created = r.created_at.to_rfc3339();
         let sql = if self.is_sqlite() {
             "INSERT INTO acl_rules (id, tenant_id, priority, action, src_selector_json, dst_selector_json, protocols_json, ports_json, enabled, description, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(id) DO UPDATE SET priority=excluded.priority, action=excluded.action, src_selector_json=excluded.src_selector_json, dst_selector_json=excluded.dst_selector_json, protocols_json=excluded.protocols_json, ports_json=excluded.ports_json, enabled=excluded.enabled, description=excluded.description"
+             ON CONFLICT(id) DO UPDATE SET priority=excluded.priority, action=excluded.action, src_selector_json=excluded.src_selector_json, dst_selector_json=excluded.dst_selector_json, protocols_json=excluded.protocols_json, ports_json=excluded.ports_json, enabled=excluded.enabled, description=excluded.description \
+             WHERE acl_rules.tenant_id = excluded.tenant_id"
         } else {
             "INSERT INTO acl_rules (id, tenant_id, priority, action, src_selector_json, dst_selector_json, protocols_json, ports_json, enabled, description, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
-             ON CONFLICT(id) DO UPDATE SET priority=EXCLUDED.priority, action=EXCLUDED.action, src_selector_json=EXCLUDED.src_selector_json, dst_selector_json=EXCLUDED.dst_selector_json, protocols_json=EXCLUDED.protocols_json, ports_json=EXCLUDED.ports_json, enabled=EXCLUDED.enabled, description=EXCLUDED.description"
+             ON CONFLICT(id) DO UPDATE SET priority=EXCLUDED.priority, action=EXCLUDED.action, src_selector_json=EXCLUDED.src_selector_json, dst_selector_json=EXCLUDED.dst_selector_json, protocols_json=EXCLUDED.protocols_json, ports_json=EXCLUDED.ports_json, enabled=EXCLUDED.enabled, description=EXCLUDED.description \
+             WHERE acl_rules.tenant_id = EXCLUDED.tenant_id"
         };
-        match &self.pool {
-            DbPool::Sqlite(p) => {
-                sqlx::query(sql)
-                    .bind(&r.id)
-                    .bind(&r.tenant_id)
-                    .bind(r.priority)
-                    .bind(&r.action)
-                    .bind(&src)
-                    .bind(&dst)
-                    .bind(&proto)
-                    .bind(&ports)
-                    .bind(en)
-                    .bind(&r.description)
-                    .bind(&created)
-                    .execute(p)
-                    .await?;
-            }
-            DbPool::Postgres(p) => {
-                sqlx::query(sql)
-                    .bind(&r.id)
-                    .bind(&r.tenant_id)
-                    .bind(r.priority)
-                    .bind(&r.action)
-                    .bind(&src)
-                    .bind(&dst)
-                    .bind(&proto)
-                    .bind(&ports)
-                    .bind(en)
-                    .bind(&r.description)
-                    .bind(&created)
-                    .execute(p)
-                    .await?;
-            }
+        let affected = match &self.pool {
+            DbPool::Sqlite(p) => sqlx::query(sql)
+                .bind(&r.id)
+                .bind(&r.tenant_id)
+                .bind(r.priority)
+                .bind(&r.action)
+                .bind(&src)
+                .bind(&dst)
+                .bind(&proto)
+                .bind(&ports)
+                .bind(en)
+                .bind(&r.description)
+                .bind(&created)
+                .execute(p)
+                .await?
+                .rows_affected(),
+            DbPool::Postgres(p) => sqlx::query(sql)
+                .bind(&r.id)
+                .bind(&r.tenant_id)
+                .bind(r.priority)
+                .bind(&r.action)
+                .bind(&src)
+                .bind(&dst)
+                .bind(&proto)
+                .bind(&ports)
+                .bind(en)
+                .bind(&r.description)
+                .bind(&created)
+                .execute(p)
+                .await?
+                .rows_affected(),
+        };
+        if affected == 0 {
+            bail!("ACL rule ID belongs to another tenant");
         }
         Ok(())
     }
@@ -2577,40 +2733,43 @@ impl Database {
         let created = r.created_at.to_rfc3339();
         let sql = if self.is_sqlite() {
             "INSERT INTO fqdn_resources (id, tenant_id, name, fqdn_pattern, ports_json, escape_device_ids_json, allowed_groups_json, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name, fqdn_pattern=excluded.fqdn_pattern, ports_json=excluded.ports_json, escape_device_ids_json=excluded.escape_device_ids_json, allowed_groups_json=excluded.allowed_groups_json, enabled=excluded.enabled"
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, fqdn_pattern=excluded.fqdn_pattern, ports_json=excluded.ports_json, escape_device_ids_json=excluded.escape_device_ids_json, allowed_groups_json=excluded.allowed_groups_json, enabled=excluded.enabled \
+             WHERE fqdn_resources.tenant_id = excluded.tenant_id"
         } else {
             "INSERT INTO fqdn_resources (id, tenant_id, name, fqdn_pattern, ports_json, escape_device_ids_json, allowed_groups_json, enabled, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-             ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name, fqdn_pattern=EXCLUDED.fqdn_pattern, ports_json=EXCLUDED.ports_json, escape_device_ids_json=EXCLUDED.escape_device_ids_json, allowed_groups_json=EXCLUDED.allowed_groups_json, enabled=EXCLUDED.enabled"
+             ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name, fqdn_pattern=EXCLUDED.fqdn_pattern, ports_json=EXCLUDED.ports_json, escape_device_ids_json=EXCLUDED.escape_device_ids_json, allowed_groups_json=EXCLUDED.allowed_groups_json, enabled=EXCLUDED.enabled \
+             WHERE fqdn_resources.tenant_id = EXCLUDED.tenant_id"
         };
-        match &self.pool {
-            DbPool::Sqlite(p) => {
-                sqlx::query(sql)
-                    .bind(&r.id)
-                    .bind(&r.tenant_id)
-                    .bind(&r.name)
-                    .bind(&r.fqdn_pattern)
-                    .bind(&ports)
-                    .bind(&esc)
-                    .bind(&grp)
-                    .bind(en)
-                    .bind(&created)
-                    .execute(p)
-                    .await?;
-            }
-            DbPool::Postgres(p) => {
-                sqlx::query(sql)
-                    .bind(&r.id)
-                    .bind(&r.tenant_id)
-                    .bind(&r.name)
-                    .bind(&r.fqdn_pattern)
-                    .bind(&ports)
-                    .bind(&esc)
-                    .bind(&grp)
-                    .bind(en)
-                    .bind(&created)
-                    .execute(p)
-                    .await?;
-            }
+        let affected = match &self.pool {
+            DbPool::Sqlite(p) => sqlx::query(sql)
+                .bind(&r.id)
+                .bind(&r.tenant_id)
+                .bind(&r.name)
+                .bind(&r.fqdn_pattern)
+                .bind(&ports)
+                .bind(&esc)
+                .bind(&grp)
+                .bind(en)
+                .bind(&created)
+                .execute(p)
+                .await?
+                .rows_affected(),
+            DbPool::Postgres(p) => sqlx::query(sql)
+                .bind(&r.id)
+                .bind(&r.tenant_id)
+                .bind(&r.name)
+                .bind(&r.fqdn_pattern)
+                .bind(&ports)
+                .bind(&esc)
+                .bind(&grp)
+                .bind(en)
+                .bind(&created)
+                .execute(p)
+                .await?
+                .rows_affected(),
+        };
+        if affected == 0 {
+            bail!("FQDN resource ID belongs to another tenant");
         }
         Ok(())
     }
@@ -2971,40 +3130,31 @@ impl Database {
         let created_at = Utc::now();
         let created_str = created_at.to_rfc3339();
 
-        let (prev_seq, prev_hash): (i64, String) = match &self.pool {
+        // Serialize hash-chain read + insert inside a transaction to prevent concurrent seq collisions
+        let (next_seq, prev_hash, entry_hash) = match &self.pool {
             DbPool::Sqlite(p) => {
+                let mut tx = p.begin().await?;
                 let row = sqlx::query("SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1")
-                    .fetch_optional(p)
+                    .fetch_optional(&mut *tx)
                     .await?;
-                row.map(|r| (r.get(0), r.get(1)))
-                    .unwrap_or((0, "GENESIS".to_string()))
-            }
-            DbPool::Postgres(p) => {
-                let row = sqlx::query("SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1")
-                    .fetch_optional(p)
-                    .await?;
-                row.map(|r| (r.get(0), r.get(1)))
-                    .unwrap_or((0, "GENESIS".to_string()))
-            }
-        };
-        let next_seq = prev_seq + 1;
-        let entry_hash = compute_audit_entry_hash(
-            vault,
-            next_seq,
-            &id,
-            tenant_id,
-            actor_email,
-            action,
-            target_type,
-            target_id,
-            &details_str,
-            &created_str,
-            &prev_hash,
-        );
-
-        let sql = "INSERT INTO audit_logs (seq, id, tenant_id, actor_user_id, actor_email, action, target_type, target_id, ip, details_json, prev_hash, entry_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
-        match &self.pool {
-            DbPool::Sqlite(p) => {
+                let (prev_seq, prev_hash): (i64, String) = row
+                    .map(|r| (r.get(0), r.get(1)))
+                    .unwrap_or((0, "GENESIS".to_string()));
+                let next_seq = prev_seq + 1;
+                let entry_hash = compute_audit_entry_hash(
+                    vault,
+                    next_seq,
+                    &id,
+                    tenant_id,
+                    actor_email,
+                    action,
+                    target_type,
+                    target_id,
+                    &details_str,
+                    &created_str,
+                    &prev_hash,
+                );
+                let sql = "INSERT INTO audit_logs (seq, id, tenant_id, actor_user_id, actor_email, action, target_type, target_id, ip, details_json, prev_hash, entry_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
                 sqlx::query(sql)
                     .bind(next_seq)
                     .bind(&id)
@@ -3019,11 +3169,38 @@ impl Database {
                     .bind(&prev_hash)
                     .bind(&entry_hash)
                     .bind(&created_str)
-                    .execute(p)
+                    .execute(&mut *tx)
                     .await?;
+                tx.commit().await?;
+                (next_seq, prev_hash, entry_hash)
             }
             DbPool::Postgres(p) => {
-                sqlx::query(pg_sql(sql))
+                let mut tx = p.begin().await?;
+                sqlx::query("SELECT pg_advisory_xact_lock(7742001)")
+                    .execute(&mut *tx)
+                    .await?;
+                let row = sqlx::query("SELECT seq, entry_hash FROM audit_logs ORDER BY seq DESC LIMIT 1")
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                let (prev_seq, prev_hash): (i64, String) = row
+                    .map(|r| (r.get(0), r.get(1)))
+                    .unwrap_or((0, "GENESIS".to_string()));
+                let next_seq = prev_seq + 1;
+                let entry_hash = compute_audit_entry_hash(
+                    vault,
+                    next_seq,
+                    &id,
+                    tenant_id,
+                    actor_email,
+                    action,
+                    target_type,
+                    target_id,
+                    &details_str,
+                    &created_str,
+                    &prev_hash,
+                );
+                let sql = "INSERT INTO audit_logs (seq, id, tenant_id, actor_user_id, actor_email, action, target_type, target_id, ip, details_json, prev_hash, entry_hash, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
+                sqlx::query(sql)
                     .bind(next_seq)
                     .bind(&id)
                     .bind(tenant_id)
@@ -3037,10 +3214,16 @@ impl Database {
                     .bind(&prev_hash)
                     .bind(&entry_hash)
                     .bind(&created_str)
-                    .execute(p)
+                    .execute(&mut *tx)
                     .await?;
+                let _ = sqlx::query("SELECT setval(pg_get_serial_sequence('audit_logs', 'seq'), $1, true)")
+                    .bind(next_seq)
+                    .execute(&mut *tx)
+                    .await;
+                tx.commit().await?;
+                (next_seq, prev_hash, entry_hash)
             }
-        }
+        };
 
         Ok(AuditLogRecord {
             seq: next_seq,
@@ -3133,86 +3316,100 @@ impl Database {
     }
 
     pub async fn verify_audit_chain(&self, vault: &SecretVault) -> Result<(bool, usize, Option<i64>)> {
-        let sql = "SELECT seq, id, tenant_id, actor_email, action, target_type, target_id, details_json, prev_hash, entry_hash, created_at FROM audit_logs ORDER BY seq ASC";
-        let rows: Vec<(
-            i64,
-            String,
-            Option<String>,
-            Option<String>,
-            String,
-            String,
-            Option<String>,
-            String,
-            String,
-            String,
-            String,
-        )> = match &self.pool {
-            DbPool::Sqlite(p) => sqlx::query(sql)
-                .fetch_all(p)
-                .await?
-                .into_iter()
-                .map(|r| {
-                    (
-                        r.get(0),
-                        r.get(1),
-                        r.get(2),
-                        r.get(3),
-                        r.get(4),
-                        r.get(5),
-                        r.get(6),
-                        r.get(7),
-                        r.get(8),
-                        r.get(9),
-                        r.get(10),
-                    )
-                })
-                .collect(),
-            DbPool::Postgres(p) => sqlx::query(sql)
-                .fetch_all(p)
-                .await?
-                .into_iter()
-                .map(|r| {
-                    (
-                        r.get(0),
-                        r.get(1),
-                        r.get(2),
-                        r.get(3),
-                        r.get(4),
-                        r.get(5),
-                        r.get(6),
-                        r.get(7),
-                        r.get(8),
-                        r.get(9),
-                        r.get(10),
-                    )
-                })
-                .collect(),
-        };
-
+        let sql = "SELECT seq, id, tenant_id, actor_email, action, target_type, target_id, details_json, prev_hash, entry_hash, created_at FROM audit_logs WHERE seq > ? ORDER BY seq ASC LIMIT 1000";
+        let mut cursor = i64::MIN;
+        let mut total_checked = 0usize;
         let mut expected_prev = "GENESIS".to_string();
-        for (seq, id, tid, actor_email, action, ttype, target_id, details_str, prev_hash, entry_hash, created_str) in &rows {
-            if prev_hash != &expected_prev {
-                return Ok((false, rows.len(), Some(*seq)));
+
+        loop {
+            let batch: Vec<(
+                i64,
+                String,
+                Option<String>,
+                Option<String>,
+                String,
+                String,
+                Option<String>,
+                String,
+                String,
+                String,
+                String,
+            )> = match &self.pool {
+                DbPool::Sqlite(p) => sqlx::query(sql)
+                    .bind(cursor)
+                    .fetch_all(p)
+                    .await?
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get(0),
+                            r.get(1),
+                            r.get(2),
+                            r.get(3),
+                            r.get(4),
+                            r.get(5),
+                            r.get(6),
+                            r.get(7),
+                            r.get(8),
+                            r.get(9),
+                            r.get(10),
+                        )
+                    })
+                    .collect(),
+                DbPool::Postgres(p) => sqlx::query(pg_sql(sql))
+                    .bind(cursor)
+                    .fetch_all(p)
+                    .await?
+                    .into_iter()
+                    .map(|r| {
+                        (
+                            r.get(0),
+                            r.get(1),
+                            r.get(2),
+                            r.get(3),
+                            r.get(4),
+                            r.get(5),
+                            r.get(6),
+                            r.get(7),
+                            r.get(8),
+                            r.get(9),
+                            r.get(10),
+                        )
+                    })
+                    .collect(),
+            };
+            if batch.is_empty() {
+                break;
             }
-            let recomputed = compute_audit_entry_hash(
-                vault,
-                *seq,
-                id,
-                tid.as_deref(),
-                actor_email.as_deref(),
-                action,
-                ttype,
-                target_id.as_deref(),
-                details_str,
-                created_str,
-                prev_hash,
-            );
-            if recomputed != *entry_hash {
-                return Ok((false, rows.len(), Some(*seq)));
+            for (seq, id, tid, actor_email, action, ttype, target_id, details_str, prev_hash, entry_hash, created_str) in &batch {
+                total_checked += 1;
+                cursor = *seq;
+                if prev_hash != &expected_prev {
+                    return Ok((false, total_checked, Some(*seq)));
+                }
+                let recomputed = compute_audit_entry_hash(
+                    vault,
+                    *seq,
+                    id,
+                    tid.as_deref(),
+                    actor_email.as_deref(),
+                    action,
+                    ttype,
+                    target_id.as_deref(),
+                    details_str,
+                    created_str,
+                    prev_hash,
+                );
+                if recomputed != *entry_hash {
+                    return Ok((false, total_checked, Some(*seq)));
+                }
+                expected_prev = entry_hash.clone();
             }
-            expected_prev = entry_hash.clone();
+            if batch.len() < 1000 {
+                break;
+            }
         }
-        Ok((true, rows.len(), None))
+        Ok((true, total_checked, None))
     }
 
     pub async fn insert_backup_history(&self, b: &BackupHistoryRecord) -> Result<()> {
@@ -3517,6 +3714,54 @@ mod tests {
         assert!(ok);
         assert_eq!(count, 2);
         assert!(bad_seq.is_none());
+
+        // Cross-tenant ACL rule overwrite must be rejected
+        let acl1 = AclRuleRecord {
+            id: "acl-shared-id".to_string(),
+            tenant_id: t1.id.clone(),
+            priority: 100,
+            action: "allow".to_string(),
+            src_selector: serde_json::json!({"all": true}),
+            dst_selector: serde_json::json!({"all": true}),
+            protocols: vec!["any".to_string()],
+            ports: vec!["*".to_string()],
+            enabled: true,
+            description: "t1 rule".to_string(),
+            created_at: Utc::now(),
+        };
+        db.upsert_acl_rule(&acl1).await.unwrap();
+        let mut acl_attack = acl1.clone();
+        acl_attack.tenant_id = t2.id.clone();
+        acl_attack.action = "deny".to_string();
+        assert!(db.upsert_acl_rule(&acl_attack).await.is_err());
+
+        // Cross-tenant FQDN resource overwrite must be rejected
+        let res1 = FqdnResourceRecord {
+            id: "res-shared-id".to_string(),
+            tenant_id: t1.id.clone(),
+            name: "Internal Git".to_string(),
+            fqdn_pattern: "git.internal".to_string(),
+            ports: vec!["443".to_string()],
+            escape_device_ids: vec![],
+            allowed_groups: vec![],
+            enabled: true,
+            created_at: Utc::now(),
+        };
+        db.upsert_fqdn_resource(&res1).await.unwrap();
+        let mut res_attack = res1.clone();
+        res_attack.tenant_id = t2.id.clone();
+        res_attack.fqdn_pattern = "evil.example".to_string();
+        assert!(db.upsert_fqdn_resource(&res_attack).await.is_err());
+
+        // Password reset token must only be consumed once
+        db.create_password_reset_token(&u.id, "reset-hash-1", Utc::now() + chrono::Duration::minutes(10))
+            .await
+            .unwrap();
+        assert_eq!(
+            db.consume_password_reset_token("reset-hash-1").await.unwrap().as_deref(),
+            Some(u.id.as_str())
+        );
+        assert!(db.consume_password_reset_token("reset-hash-1").await.unwrap().is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -10,7 +10,7 @@ use chrono::Utc;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
-use turnbuckle_crypto::constant_time_eq_hex;
+use turnbuckle_crypto::constant_time_eq_str;
 
 use crate::middleware::extract_client_info;
 use crate::state::{AppState, SecuritySettings};
@@ -75,7 +75,7 @@ pub async fn prometheus_metrics(
         .and_then(|v| v.to_str().ok())
         .and_then(|h| h.strip_prefix("Bearer "))
         .map(str::trim)
-        .map(|given| !expected_tok.is_empty() && constant_time_eq_hex(given, &expected_tok))
+        .map(|given| !expected_tok.is_empty() && constant_time_eq_str(given, &expected_tok))
         .unwrap_or(false);
 
     if !is_loopback && !bearer_ok {

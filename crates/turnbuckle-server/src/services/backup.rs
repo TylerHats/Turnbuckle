@@ -136,7 +136,7 @@ pub async fn create_backup(state: &AppState, trigger_type: &str, encrypt: bool) 
         let mut nonce_bytes = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
         let ct = cipher
-            .encrypt(Nonce::from_slice(&nonce_bytes), raw_archive.as_slice())
+            .encrypt(&Nonce::from(nonce_bytes), raw_archive.as_slice())
             .map_err(|e| anyhow!("Backup encryption failed: {e}"))?;
         let mut out = Vec::with_capacity(8 + 12 + ct.len());
         out.extend_from_slice(MAGIC_ENC_V1);
@@ -183,7 +183,7 @@ fn decrypt_if_needed(state: &AppState, raw: &[u8]) -> Result<(Vec<u8>, bool)> {
         let key = state.vault.derive_subkey("backup-archive-v1");
         let cipher = Aes256Gcm::new_from_slice(&*key).map_err(|e| anyhow!("{e}"))?;
         let pt = cipher
-            .decrypt(Nonce::from_slice(nonce_bytes), ct)
+            .decrypt(&Nonce::from(<[u8; 12]>::try_from(nonce_bytes).map_err(|_| anyhow::anyhow!("Invalid nonce length"))?), ct)
             .map_err(|_| anyhow!("Backup decryption failed (wrong master key or corrupted file)."))?;
         Ok((pt, true))
     } else {
@@ -441,38 +441,66 @@ pub async fn upload_backup_offbox(
             Ok(full_url)
         }
         "sftp" => {
-            if cfg.sftp_host.trim().is_empty() || cfg.sftp_user.trim().is_empty() {
+            let sftp_host = cfg.sftp_host.trim();
+            let sftp_user = cfg.sftp_user.trim();
+            if sftp_host.is_empty() || sftp_user.is_empty() {
                 bail!("Incomplete SFTP off-box settings");
             }
+            let is_safe_token = |s: &str| {
+                !s.starts_with('-')
+                    && !s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '!' | ';' | '|' | '&' | '`' | '$'))
+            };
+            if !is_safe_token(sftp_host) || !is_safe_token(sftp_user) {
+                bail!("Invalid characters in SFTP host or user");
+            }
             let remote_dir = cfg.sftp_remote_dir.trim();
+            if !remote_dir.is_empty()
+                && (remote_dir.starts_with('-')
+                    || remote_dir.contains("..")
+                    || remote_dir.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '!' | ';' | '|' | '&' | '`' | '$' | '"')))
+            {
+                bail!("Invalid characters in SFTP remote directory");
+            }
             let remote_target = if remote_dir.is_empty() {
                 clean.clone()
             } else {
                 format!("{}/{}", remote_dir.trim_end_matches('/'), clean)
             };
+            let local_str = local_path.to_string_lossy();
+            if local_str.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                bail!("Invalid local backup path for SFTP batch upload");
+            }
             let mut cmd = Command::new("sftp");
             cmd.arg("-o").arg("BatchMode=yes")
                 .arg("-o").arg("StrictHostKeyChecking=accept-new")
                 .arg("-P").arg(cfg.sftp_port.max(1).to_string());
             if !cfg.sftp_key_path.trim().is_empty() {
-                cmd.arg("-i").arg(cfg.sftp_key_path.trim());
+                let key_path = Path::new(cfg.sftp_key_path.trim());
+                if !key_path.exists()
+                    || cfg.sftp_key_path.contains("..")
+                    || cfg.sftp_key_path.chars().any(|c| c.is_control())
+                {
+                    bail!("Invalid SFTP identity key path");
+                }
+                cmd.arg("-i").arg(key_path);
             }
-            cmd.arg(format!("{}@{}", cfg.sftp_user.trim(), cfg.sftp_host.trim()))
+            cmd.arg("--")
+                .arg(format!("{sftp_user}@{sftp_host}"))
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped());
 
             let mut child = cmd.spawn().context("Spawning sftp for off-box sync")?;
             if let Some(mut stdin) = child.stdin.take() {
-                let batch = format!("put {} {}\n", local_path.display(), remote_target);
+                let batch = format!("put \"{local_str}\" \"{remote_target}\"\n");
                 stdin.write_all(batch.as_bytes()).await?;
             }
             let out = child.wait_with_output().await?;
             if !out.status.success() {
                 bail!("SFTP upload failed: {}", String::from_utf8_lossy(&out.stderr).trim());
             }
-            info!("Uploaded encrypted backup {clean} to SFTP {}", cfg.sftp_host);
-            Ok(format!("sftp://{}@{}/{}", cfg.sftp_user.trim(), cfg.sftp_host.trim(), remote_target))
+            info!("Uploaded encrypted backup {clean} to SFTP {sftp_host}");
+            Ok(format!("sftp://{sftp_user}@{sftp_host}/{remote_target}"))
         }
         _ => bail!("Off-box provider not configured"),
     }

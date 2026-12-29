@@ -144,9 +144,13 @@ pub async fn update_tenant(
     if let Some(m) = req.max_devices {
         tenant.max_devices = m;
     }
-    if let Some(mods) = req.modules {
+    let ipc_changed = if let Some(mods) = req.modules {
+        let changed = mods.local_ipc_allowed != tenant.modules.local_ipc_allowed;
         tenant.modules = mods;
-    }
+        changed
+    } else {
+        false
+    };
     if let Some(sp) = req.session_policy {
         tenant.session_policy = sp;
     }
@@ -158,6 +162,25 @@ pub async fn update_tenant(
     }
     if let Err(e) = state.db.update_tenant(&tenant).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+    }
+    if ipc_changed {
+        let mut eff_ipc = state.local_ipc.read().await.clone();
+        if !tenant.modules.local_ipc_allowed {
+            eff_ipc.enabled = false;
+        }
+        if let Ok(devs) = state.db.list_devices_for_tenant(&tenant.id).await {
+            for d in devs {
+                state
+                    .hub
+                    .send_to_device(
+                        &d.id,
+                        turnbuckle_proto::ControlWsMessage::LocalIpcConfigUpdate {
+                            ipc: eff_ipc.clone(),
+                        },
+                    )
+                    .await;
+            }
+        }
     }
     let _ = state
         .db
@@ -191,7 +214,41 @@ pub async fn delete_tenant(
     if !auth.has_system_perm(Permission::SystemTenantsManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
-    let _ = state.db.delete_tenant(&tenant_id).await;
+    if let Err(e) = crate::middleware::require_admin_step_up(&state, &auth).await {
+        return e.into_response();
+    }
+    // Evict live agents & relay entries for this tenant before deleting it
+    if let Ok(devs) = state.db.list_devices_for_tenant(&tenant_id).await {
+        for dev in devs {
+            state.hub.force_disconnect_agent(&dev.id).await;
+            if let Ok(pk_bytes) = base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                &dev.wg_public_key,
+            ) {
+                if let Ok(arr) = <[u8; 32]>::try_from(pk_bytes.as_slice()) {
+                    state.hub.remove_adjacency(&arr).await;
+                    state.relay.wss_hub.disconnect_peer(&arr).await;
+                }
+            }
+        }
+    }
+    if let Err(e) = state.db.delete_tenant(&tenant_id).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+    }
+    let _ = state
+        .db
+        .append_audit(
+            &state.vault,
+            None,
+            Some(&auth.user.id),
+            Some(&auth.user.email),
+            "tenant.deleted",
+            "tenant",
+            Some(&tenant_id),
+            &auth.client_ip,
+            &serde_json::json!({}),
+        )
+        .await;
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -430,7 +487,21 @@ pub async fn update_tenant_device(
         dev.state = st;
     }
     if let Some(uid) = req.owner_user_id {
-        dev.owner_user_id = if uid.is_empty() { None } else { Some(uid) };
+        if uid.trim().is_empty() {
+            dev.owner_user_id = None;
+        } else {
+            let Ok(Some(target_user)) = state.db.get_user_by_id(&uid).await else {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "owner_user_not_found"}))).into_response();
+            };
+            if target_user.is_global_admin && !auth.user.is_global_admin {
+                return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "cannot_bind_global_admin"}))).into_response();
+            }
+            let memberships = state.db.list_user_memberships(&uid).await.unwrap_or_default();
+            if !memberships.iter().any(|m| m.tenant_id == tenant_id) {
+                return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "owner_user_not_in_tenant"}))).into_response();
+            }
+            dev.owner_user_id = Some(uid);
+        }
     }
     if let Some(esc) = req.is_escape_endpoint {
         dev.is_escape_endpoint = esc;
@@ -476,9 +547,27 @@ pub async fn delete_tenant_device(
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantDevicesManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
-    let _ = state.db.delete_device(&device_id).await;
-    peermap::push_tenant_peer_maps(&state, &tenant_id).await;
-    Json(serde_json::json!({ "ok": true })).into_response()
+    let existing_dev = state.db.get_device(&device_id).await.ok().flatten();
+    match state.db.delete_device_in_tenant(&tenant_id, &device_id).await {
+        Ok(true) => {
+            state.hub.force_disconnect_agent(&device_id).await;
+            if let Some(dev) = existing_dev {
+                if let Ok(pk_bytes) = base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    &dev.wg_public_key,
+                ) {
+                    if let Ok(arr) = <[u8; 32]>::try_from(pk_bytes.as_slice()) {
+                        state.hub.remove_adjacency(&arr).await;
+                        state.relay.wss_hub.disconnect_peer(&arr).await;
+                    }
+                }
+            }
+            peermap::push_tenant_peer_maps(&state, &tenant_id).await;
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Ok(false) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "device_not_found"}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -508,6 +597,19 @@ pub async fn create_enrollment_token(
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantPrekeyedTokensManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    let bound_uid = req.bound_user_id.filter(|s| !s.trim().is_empty());
+    if let Some(ref uid) = bound_uid {
+        let Ok(Some(target_user)) = state.db.get_user_by_id(uid).await else {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "bound_user_not_found"}))).into_response();
+        };
+        if target_user.is_global_admin && !auth.user.is_global_admin {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "cannot_bind_global_admin"}))).into_response();
+        }
+        let memberships = state.db.list_user_memberships(uid).await.unwrap_or_default();
+        if !memberships.iter().any(|m| m.tenant_id == tenant_id) {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "bound_user_not_in_tenant"}))).into_response();
+        }
+    }
     let raw_token = format!("tbk_{}", random_token_urlsafe(24));
     let enc = state
         .vault
@@ -516,7 +618,7 @@ pub async fn create_enrollment_token(
     let rec = EnrollmentTokenRecord {
         id: Uuid::new_v4().to_string(),
         tenant_id: tenant_id.clone(),
-        bound_user_id: req.bound_user_id.filter(|s| !s.trim().is_empty()),
+        bound_user_id: bound_uid,
         label: req.label,
         token_hash: sha256_hex(raw_token.as_bytes()),
         token_ciphertext_enc: enc,
@@ -565,13 +667,25 @@ pub async fn list_enrollment_tokens(
     let tokens = state.db.list_enrollment_tokens(&tenant_id).await.unwrap_or_default();
     let proxy = state.proxy_settings.read().await.clone();
     let base = proxy.public_url.trim_end_matches('/');
+    let now = Utc::now();
     let enriched: Vec<_> = tokens
         .into_iter()
         .map(|t| {
-            let plain = state.vault.decrypt("enrollment-token", &t.token_ciphertext_enc).ok();
+            let active = t.revoked_at.is_none()
+                && t.expires_at.map(|e| e > now).unwrap_or(true)
+                && t.use_count < t.max_uses;
+            let prekeyed_base = if active {
+                state
+                    .vault
+                    .decrypt("enrollment-token", &t.token_ciphertext_enc)
+                    .ok()
+                    .map(|p| format!("{base}/api/public/download/prekeyed/{p}"))
+            } else {
+                None
+            };
             serde_json::json!({
                 "token": t,
-                "prekeyed_base": plain.as_ref().map(|p| format!("{base}/api/public/download/prekeyed/{p}"))
+                "prekeyed_base": prekeyed_base
             })
         })
         .collect();
@@ -592,8 +706,15 @@ pub async fn revoke_enrollment_token(
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantPrekeyedTokensManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
-    let _ = state.db.revoke_enrollment_token(&token_id).await;
-    Json(serde_json::json!({ "ok": true })).into_response()
+    match state
+        .db
+        .revoke_enrollment_token_in_tenant(&tenant_id, &token_id)
+        .await
+    {
+        Ok(true) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Ok(false) => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "token_not_found"}))).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    }
 }
 
 // =============================================================================
@@ -658,7 +779,9 @@ pub async fn upsert_acl_rule(
         description: req.description,
         created_at: Utc::now(),
     };
-    let _ = state.db.upsert_acl_rule(&rec).await;
+    if let Err(e) = state.db.upsert_acl_rule(&rec).await {
+        return (StatusCode::CONFLICT, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+    }
     peermap::push_tenant_peer_maps(&state, &tenant_id).await;
     Json(rec).into_response()
 }
@@ -727,6 +850,18 @@ pub async fn upsert_fqdn_resource(
     if !auth.has_tenant_perm(&tenant_id, Permission::TenantResourcesManage) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response();
     }
+    for esc_id in &req.escape_device_ids {
+        match state.db.get_device(esc_id).await {
+            Ok(Some(d)) if d.tenant_id == tenant_id => {}
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"error": "escape_device_not_in_tenant"})),
+                )
+                    .into_response();
+            }
+        }
+    }
     let rec = FqdnResourceRecord {
         id: req.id.unwrap_or_else(|| Uuid::new_v4().to_string()),
         tenant_id: tenant_id.clone(),
@@ -738,7 +873,9 @@ pub async fn upsert_fqdn_resource(
         enabled: req.enabled,
         created_at: Utc::now(),
     };
-    let _ = state.db.upsert_fqdn_resource(&rec).await;
+    if let Err(e) = state.db.upsert_fqdn_resource(&rec).await {
+        return (StatusCode::CONFLICT, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+    }
     peermap::push_tenant_peer_maps(&state, &tenant_id).await;
     Json(rec).into_response()
 }

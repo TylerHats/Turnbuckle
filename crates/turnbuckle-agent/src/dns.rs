@@ -169,28 +169,70 @@ pub fn evaluate_dns_and_network_rules(
     eval
 }
 
+pub fn detect_is_metered() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = Command::new("nmcli")
+            .args(["-t", "-f", "GENERAL.METERED", "dev", "show"])
+            .output()
+        {
+            if out.status.success() {
+                let txt = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                if txt.contains("yes") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 pub fn apply_os_dns(iface_name: &str, policy: &DnsPolicy, eval: &NetworkRuleEvaluation) {
     if eval.bypass_vpn_dns || !policy.use_vpn_dns || policy.upstream_servers.is_empty() {
         restore_os_dns(iface_name);
         return;
     }
+    let valid_servers: Vec<String> = policy
+        .upstream_servers
+        .iter()
+        .filter_map(|s| s.trim().parse::<IpAddr>().ok().map(|ip| ip.to_string()))
+        .collect();
+    if valid_servers.is_empty() {
+        return;
+    }
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let valid_domains: Vec<String> = policy
+        .split_domains
+        .iter()
+        .map(|d| d.trim().to_string())
+        .filter(|d| {
+            !d.is_empty()
+                && !d.starts_with('-')
+                && !d.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
+        .collect();
+
     #[cfg(target_os = "linux")]
     {
         let mut args = vec!["dns", iface_name];
-        let servers: Vec<&str> = policy.upstream_servers.iter().map(|s| s.as_str()).collect();
-        args.extend(servers);
+        let srefs: Vec<&str> = valid_servers.iter().map(|s| s.as_str()).collect();
+        args.extend(srefs);
         let _ = Command::new("resolvectl").args(&args).output();
-        if !policy.split_domains.is_empty() {
+        if !valid_domains.is_empty() {
             let mut dargs = vec!["domain", iface_name];
-            let doms: Vec<String> = policy.split_domains.iter().map(|d| format!("~{d}")).collect();
+            let doms: Vec<String> = valid_domains.iter().map(|d| format!("~{d}")).collect();
             let drefs: Vec<&str> = doms.iter().map(|s| s.as_str()).collect();
             dargs.extend(drefs);
             let _ = Command::new("resolvectl").args(&dargs).output();
+        } else {
+            let _ = Command::new("resolvectl")
+                .args(["domain", iface_name, "~."])
+                .output();
         }
     }
     #[cfg(target_os = "windows")]
     {
-        if let Some(first_dns) = policy.upstream_servers.first() {
+        if let Some(first_dns) = valid_servers.first() {
             let _ = Command::new("netsh")
                 .args(["interface", "ip", "set", "dns", iface_name, "static", first_dns])
                 .output();

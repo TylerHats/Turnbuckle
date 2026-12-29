@@ -8,7 +8,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
-use turnbuckle_crypto::{constant_time_eq_hex, hash_password};
+use turnbuckle_crypto::{constant_time_eq_str, hash_password};
 use turnbuckle_proto::{BrandingConfig, RelayNetworkConfig};
 
 use crate::middleware::extract_client_info;
@@ -43,7 +43,7 @@ async fn verify_oobe_bootstrap(
         .filter(|s| !s.is_empty())
         .or_else(|| body_token.map(str::trim).filter(|s| !s.is_empty()))
         .unwrap_or("");
-    if !supplied.is_empty() && constant_time_eq_hex(supplied, &exp) {
+    if !supplied.is_empty() && constant_time_eq_str(supplied, &exp) {
         Ok(())
     } else {
         Err((
@@ -372,8 +372,10 @@ pub async fn complete_oobe(
             .into_response();
     }
 
+    let parsed_nets = crate::state::parse_proxy_nets(&req.proxy.trusted_proxies);
     *state.branding.write().await = branding;
     *state.proxy_settings.write().await = req.proxy;
+    *state.parsed_trusted_proxies.write().await = parsed_nets;
     *state.oobe_completed.write().await = true;
     *state.oobe_bootstrap_token.write().await = None;
     let _ = std::fs::remove_file(state.data_dir.join(".oobe-bootstrap-token"));

@@ -3,6 +3,7 @@ import { Laptop, QrCode, Fingerprint, Shield, KeyRound, Trash2, Clock, Copy, Che
 import { apiFetch, runPasskeyRegister } from '../api';
 import type { DeviceRecord, TenantMembership, UserRecord } from '../types';
 import { ModalDialog } from '../components/ModalDialog';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 
 interface Props {
   user: UserRecord;
@@ -44,6 +45,12 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
   const [sessions, setSessions] = useState<any[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [confirmState, setConfirmState] = useState<{ open: boolean; title: string; description: string; onConfirm: () => void }>({
+    open: false,
+    title: '',
+    description: '',
+    onConfirm: () => {}
+  });
 
   const copyText = (key: string, text: string) => {
     navigator.clipboard?.writeText(text).then(() => {
@@ -52,6 +59,8 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
     }).catch(() => {});
   };
 
+  const tenantDevices = selectedTenant ? devices.filter((d) => d.device.tenant_id === selectedTenant) : devices;
+
   async function loadAll() {
     const [devs, sess] = await Promise.all([
       apiFetch<{ device: DeviceRecord; online: boolean }[]>('/self/devices').catch(() => []),
@@ -59,7 +68,8 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
     ]);
     setDevices(devs);
     setSessions(sess);
-    if (devs[0] && !jitDevice) setJitDevice(devs[0].device.id);
+    const filteredDevs = selectedTenant ? devs.filter((d) => d.device.tenant_id === selectedTenant) : devs;
+    setJitDevice((prev) => (filteredDevs.some((d) => d.device.id === prev) ? prev : filteredDevs[0]?.device.id || ''));
     if (selectedTenant) {
       const [cfgs, res] = await Promise.all([
         apiFetch<any[]>(`/self/wg-configs/${selectedTenant}`).catch(() => []),
@@ -67,7 +77,11 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
       ]);
       setStaticConfigs(cfgs);
       setResources(res);
-      if (res[0] && !jitResource) setJitResource(res[0].id);
+      setJitResource((prev) => (res.some((r: any) => r.id === prev) ? prev : res[0]?.id || ''));
+    } else {
+      setStaticConfigs([]);
+      setResources([]);
+      setJitResource('');
     }
   }
 
@@ -129,16 +143,26 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
   }
 
   async function startTotp() {
-    const res = await apiFetch<typeof totpSetup>('/auth/totp/begin', { method: 'POST' });
-    setTotpSetup(res);
+    setErr(null);
+    try {
+      const res = await apiFetch<typeof totpSetup>('/auth/totp/begin', { method: 'POST' });
+      setTotpSetup(res);
+    } catch (e: any) {
+      setErr(e?.message || 'Failed to start TOTP enrollment.');
+    }
   }
 
   async function confirmTotp() {
-    await apiFetch('/auth/totp/confirm', { method: 'POST', body: JSON.stringify({ code: totpCode }) });
-    setTotpSetup(null);
-    setTotpCode('');
-    setMsg('TOTP 2FA enabled!');
-    onRefreshMe();
+    setErr(null);
+    try {
+      await apiFetch('/auth/totp/confirm', { method: 'POST', body: JSON.stringify({ code: totpCode }) });
+      setTotpSetup(null);
+      setTotpCode('');
+      setMsg('TOTP 2FA enabled!');
+      onRefreshMe();
+    } catch (e: any) {
+      setErr(e?.message || 'Invalid verification code.');
+    }
   }
 
   async function confirmDisableTotp(e: React.FormEvent) {
@@ -226,7 +250,11 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
           {wgOutput && (
             <div className="p-4 rounded-xl border border-slate-500/20 space-y-3">
               <div className="flex items-start justify-between gap-2">
-                <div className="bg-white p-3 rounded-lg inline-block" dangerouslySetInnerHTML={{ __html: wgOutput.qr_svg }} />
+                <img
+                  src={`data:image/svg+xml;utf8,${encodeURIComponent(wgOutput.qr_svg)}`}
+                  alt="WireGuard configuration QR code"
+                  className="bg-white p-3 rounded-lg inline-block w-40 h-40"
+                />
                 <button
                   type="button"
                   onClick={() => copyText('wg', wgOutput.config_text)}
@@ -247,7 +275,22 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
                   <span>{c.name} ({c.overlay_ip}) {c.revoked_at ? '· REVOKED' : ''}</span>
                   {!c.revoked_at && (
                     <button
-                      onClick={() => apiFetch(`/self/wg-configs/${selectedTenant}/${c.id}`, { method: 'DELETE' }).then(loadAll)}
+                      type="button"
+                      onClick={() => setConfirmState({
+                        open: true,
+                        title: 'Revoke WireGuard Profile',
+                        description: `Revoke static WireGuard profile "${c.name}" (${c.overlay_ip})?`,
+                        onConfirm: async () => {
+                          setErr(null);
+                          try {
+                            await apiFetch(`/self/wg-configs/${selectedTenant}/${c.id}`, { method: 'DELETE' });
+                            setMsg(`Revoked profile ${c.name}.`);
+                            await loadAll();
+                          } catch (e: any) {
+                            setErr(e?.message || 'Failed to revoke WireGuard profile.');
+                          }
+                        }
+                      })}
                       className="text-red-400 hover:underline"
                     >
                       Revoke
@@ -272,7 +315,26 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
           {passkeys.map((pk) => (
             <div key={pk.id} className="flex items-center justify-between text-sm p-2.5 rounded-lg border border-slate-500/20">
               <span>{pk.label}</span>
-              <button onClick={() => apiFetch(`/self/passkeys/${pk.id}`, { method: 'DELETE' }).then(onRefreshMe)} className="text-red-400">
+              <button
+                type="button"
+                aria-label={`Delete passkey ${pk.label}`}
+                onClick={() => setConfirmState({
+                  open: true,
+                  title: 'Delete Passkey',
+                  description: `Remove passkey / security key "${pk.label}" from your account?`,
+                  onConfirm: async () => {
+                    setErr(null);
+                    try {
+                      await apiFetch(`/self/passkeys/${pk.id}`, { method: 'DELETE' });
+                      setMsg(`Removed passkey ${pk.label}.`);
+                      onRefreshMe();
+                    } catch (e: any) {
+                      setErr(e?.message || 'Failed to delete passkey.');
+                    }
+                  }
+                })}
+                className="text-red-600 dark:text-red-400"
+              >
                 <Trash2 className="w-4 h-4" />
               </button>
             </div>
@@ -288,7 +350,11 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
                 <button onClick={startTotp} className="px-4 py-2 rounded-lg border border-sky-500/40 text-sm">Enable TOTP Authenticator</button>
                 {totpSetup && (
                   <div className="p-4 rounded-xl border border-slate-500/20 space-y-3">
-                    <div className="bg-white p-2 rounded inline-block" dangerouslySetInnerHTML={{ __html: totpSetup.qr_svg }} />
+                    <img
+                      src={`data:image/svg+xml;utf8,${encodeURIComponent(totpSetup.qr_svg)}`}
+                      alt="TOTP authenticator QR code"
+                      className="bg-white p-2 rounded inline-block w-36 h-36"
+                    />
                     <div className="text-xs font-mono">Secret: {totpSetup.secret}</div>
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <span>Recovery Codes: <span className="font-mono">{totpSetup.recovery_codes.join(', ')}</span></span>
@@ -314,11 +380,11 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
 
         <div className="tb-glass rounded-2xl p-6 space-y-4">
           <h2 className="text-lg font-semibold flex items-center gap-2"><Clock className="w-5 h-5 text-sky-400" /> Temporary Access & Active Sessions</h2>
-          {resources.length > 0 && devices.length > 0 ? (
+          {resources.length > 0 && tenantDevices.length > 0 ? (
             <form onSubmit={submitJit} className="space-y-3">
               <div className="grid grid-cols-2 gap-2">
                 <select className="tb-input" value={jitDevice} onChange={(e) => setJitDevice(e.target.value)}>
-                  {devices.map((d) => <option key={d.device.id} value={d.device.id}>{d.device.name}</option>)}
+                  {tenantDevices.map((d) => <option key={d.device.id} value={d.device.id}>{d.device.name}</option>)}
                 </select>
                 <select className="tb-input" value={jitResource} onChange={(e) => setJitResource(e.target.value)}>
                   {resources.map((r) => <option key={r.id} value={r.id}>{r.name} ({r.fqdn_pattern})</option>)}
@@ -338,7 +404,27 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
             {sessions.map((s) => (
               <div key={s.id} className="flex items-center justify-between text-xs p-2 rounded-lg border border-slate-500/20">
                 <span className="truncate max-w-[260px]">{s.ip} · {s.user_agent}</span>
-                <button onClick={() => apiFetch(`/self/sessions/${s.id}`, { method: 'DELETE' }).then(loadAll)} className="text-red-400 hover:underline">Revoke</button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmState({
+                    open: true,
+                    title: 'Revoke Web Session',
+                    description: `Sign out web session from ${s.ip}?`,
+                    onConfirm: async () => {
+                      setErr(null);
+                      try {
+                        await apiFetch(`/self/sessions/${s.id}`, { method: 'DELETE' });
+                        setMsg('Web session revoked.');
+                        await loadAll();
+                      } catch (e: any) {
+                        setErr(e?.message || 'Failed to revoke session.');
+                      }
+                    }
+                  })}
+                  className="text-red-400 hover:underline"
+                >
+                  Revoke
+                </button>
               </div>
             ))}
           </div>
@@ -407,6 +493,17 @@ export const SelfServicePage: React.FC<Props> = ({ user, memberships, passkeys, 
           </div>
         </form>
       </ModalDialog>
+      <ConfirmDialog
+        open={confirmState.open}
+        title={confirmState.title}
+        description={confirmState.description}
+        onCancel={() => setConfirmState((s) => ({ ...s, open: false }))}
+        onConfirm={() => {
+          const fn = confirmState.onConfirm;
+          setConfirmState((s) => ({ ...s, open: false }));
+          fn();
+        }}
+      />
     </div>
   );
 };

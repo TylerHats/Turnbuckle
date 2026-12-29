@@ -175,7 +175,7 @@ pub async fn authorize_public_download(
 
     if safety.require_access_pin {
         let pin = req.access_pin.as_deref().unwrap_or("");
-        if !turnbuckle_crypto::constant_time_eq_hex(pin, &safety.access_pin) {
+        if !turnbuckle_crypto::constant_time_eq_str(pin, &safety.access_pin) {
             return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "invalid_access_pin"}))).into_response();
         }
     }
@@ -187,6 +187,14 @@ pub async fn authorize_public_download(
         if let Err(e) = verify_altcha_payload(&state.vault, &pow) {
             return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": format!("pow_failed: {e}")}))).into_response();
         }
+        // Prevent ALTCHA challenge replay until expiry
+        let now = Utc::now();
+        let mut spent = state.spent_altcha.write().await;
+        spent.retain(|_, exp| *exp > now);
+        if spent.contains_key(&pow.challenge) {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "pow_already_used"}))).into_response();
+        }
+        spent.insert(pow.challenge, now + Duration::seconds(360));
     }
 
     if safety.require_turnstile && !safety.turnstile_secret_key.is_empty() {
@@ -394,31 +402,31 @@ pub async fn download_raw_macos_pkg(
         .unwrap_or_default();
     if let Some(tok) = q.token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let hash = sha256_hex(tok.as_bytes());
-        let mut valid = false;
-        if let Ok(tenants) = state.db.list_tenants().await {
-            for t in tenants {
-                if let Ok(toks) = state.db.list_enrollment_tokens(&t.id).await {
-                    if let Some(found) = toks.into_iter().find(|tk| tk.token_hash == hash) {
-                        valid = found.revoked_at.is_none()
-                            && found.expires_at.map(|e| e > Utc::now()).unwrap_or(true)
-                            && (found.max_uses <= 0 || found.use_count < found.max_uses);
-                        break;
-                    }
-                }
+        let valid = match state.db.get_enrollment_token_by_hash(&hash).await {
+            Ok(Some(found)) => {
+                found.revoked_at.is_none()
+                    && found.expires_at.map(|e| e > Utc::now()).unwrap_or(true)
+                    && (found.max_uses <= 0 || found.use_count < found.max_uses)
             }
-        }
+            _ => false,
+        };
         if !valid {
             return (StatusCode::NOT_FOUND, "Pre-keyed token invalid").into_response();
         }
     } else if !safety.public_downloads_enabled {
         return (StatusCode::FORBIDDEN, "Public downloads are disabled").into_response();
     }
-    let slot_arch = if arch.trim().is_empty() { "universal" } else { arch.trim() };
+    let Ok((clean_os, slot_arch)) = crate::state::validate_os_arch(&os, if arch.trim().is_empty() { "universal" } else { arch.trim() }) else {
+        return (StatusCode::BAD_REQUEST, "Unsupported OS or architecture").into_response();
+    };
+    let Ok(_permit) = state.download_semaphore.try_acquire() else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "Too many concurrent downloads").into_response();
+    };
     let path = state
         .agent_slots_dir
-        .join("macos")
+        .join(clean_os)
         .join(slot_arch)
-        .join(slot_filename("macos", slot_arch));
+        .join(slot_filename(clean_os, slot_arch));
     match std::fs::read(&path) {
         Ok(bytes) => {
             state.downloads_total.fetch_add(1, Ordering::Relaxed);
@@ -456,9 +464,30 @@ pub async fn download_public_file(
         return (StatusCode::FORBIDDEN, "Public downloads are disabled").into_response();
     }
 
+    let Ok((clean_os, clean_arch)) = crate::state::validate_os_arch(&os, &arch) else {
+        return (StatusCode::BAD_REQUEST, "Unsupported OS or architecture").into_response();
+    };
     let trusted = state.trusted_proxy_nets().await;
     let cinfo = extract_client_info(connect.map(|c| c.0), &headers, &trusted);
+    if !safety.ip_allowlist.is_empty() && !ip_in_list(cinfo.ip, &safety.ip_allowlist) {
+        return (StatusCode::FORBIDDEN, "IP not allowlisted").into_response();
+    }
+    if ip_in_list(cinfo.ip, &safety.ip_blocklist) {
+        return (StatusCode::FORBIDDEN, "IP blocked").into_response();
+    }
     let requires_gate = safety.require_altcha_pow || safety.require_turnstile || safety.require_access_pin;
+    if !requires_gate
+        && !state
+            .rate_limiter
+            .check_and_record(
+                &format!("dl:{}", cinfo.ip),
+                safety.rate_limit_per_ip_per_hour.max(1),
+                3600,
+            )
+            .await
+    {
+        return (StatusCode::TOO_MANY_REQUESTS, "Download rate limit exceeded").into_response();
+    }
     if requires_gate {
         let Some(ticket) = q.ticket else {
             return (StatusCode::FORBIDDEN, "Missing download authorization ticket").into_response();
@@ -475,7 +504,7 @@ pub async fn download_public_file(
         return (StatusCode::SERVICE_UNAVAILABLE, "Too many concurrent downloads").into_response();
     };
 
-    match build_installer_payload(&state, &os, &arch, None).await {
+    match build_installer_payload(&state, clean_os, clean_arch, None).await {
         Ok((fname, bytes)) => {
             state.downloads_total.fetch_add(1, Ordering::Relaxed);
             (
@@ -499,23 +528,18 @@ pub async fn download_prekeyed_file(
     State(state): State<AppState>,
     AxumPath((token, os, arch)): AxumPath<(String, String, String)>,
 ) -> impl IntoResponse {
+    let Ok((clean_os, clean_arch)) = crate::state::validate_os_arch(&os, &arch) else {
+        return (StatusCode::BAD_REQUEST, "Unsupported OS or architecture").into_response();
+    };
     let hash = sha256_hex(token.as_bytes());
-    // Peek token validity (does not consume until device actually enrolls)
-    let sql_ok = {
-        let mut valid = false;
-        if let Ok(tenants) = state.db.list_tenants().await {
-            for t in tenants {
-                if let Ok(toks) = state.db.list_enrollment_tokens(&t.id).await {
-                    if let Some(found) = toks.into_iter().find(|tk| tk.token_hash == hash) {
-                        valid = found.revoked_at.is_none()
-                            && found.expires_at.map(|e| e > Utc::now()).unwrap_or(true)
-                            && (found.max_uses <= 0 || found.use_count < found.max_uses);
-                        break;
-                    }
-                }
-            }
+    // Indexed lookup (avoids scanning every tenant) without consuming until device actually enrolls
+    let sql_ok = match state.db.get_enrollment_token_by_hash(&hash).await {
+        Ok(Some(found)) => {
+            found.revoked_at.is_none()
+                && found.expires_at.map(|e| e > Utc::now()).unwrap_or(true)
+                && (found.max_uses <= 0 || found.use_count < found.max_uses)
         }
-        valid
+        _ => false,
     };
     if !sql_ok {
         return (StatusCode::NOT_FOUND, "Pre-keyed enrollment link is invalid, revoked, or exhausted").into_response();
@@ -525,7 +549,7 @@ pub async fn download_prekeyed_file(
         return (StatusCode::SERVICE_UNAVAILABLE, "Too many concurrent downloads").into_response();
     };
 
-    match build_installer_payload(&state, &os, &arch, Some(&token)).await {
+    match build_installer_payload(&state, clean_os, clean_arch, Some(&token)).await {
         Ok((fname, bytes)) => {
             state.downloads_total.fetch_add(1, Ordering::Relaxed);
             (

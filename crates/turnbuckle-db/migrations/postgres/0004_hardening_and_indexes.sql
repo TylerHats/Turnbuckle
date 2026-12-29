@@ -1,0 +1,23 @@
+ALTER TABLE tenants ALTER COLUMN max_devices TYPE BIGINT;
+ALTER TABLE users ALTER COLUMN token_version TYPE BIGINT;
+ALTER TABLE enrollment_tokens ALTER COLUMN max_uses TYPE BIGINT;
+ALTER TABLE enrollment_tokens ALTER COLUMN use_count TYPE BIGINT;
+ALTER TABLE devices ALTER COLUMN escape_priority TYPE BIGINT;
+ALTER TABLE devices ALTER COLUMN exit_priority TYPE BIGINT;
+ALTER TABLE devices ALTER COLUMN last_rtt_ms TYPE BIGINT;
+ALTER TABLE acl_rules ALTER COLUMN priority TYPE BIGINT;
+ALTER TABLE jit_requests ALTER COLUMN duration_secs TYPE BIGINT;
+
+CREATE INDEX IF NOT EXISTS idx_user_tenants_tenant_id ON user_tenants(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_vpn_sessions_active_device ON vpn_sessions(device_id) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_vpn_sessions_active_user_tenant ON vpn_sessions(user_id, tenant_id) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_acl_rules_tenant_priority ON acl_rules(tenant_id, priority);
+CREATE INDEX IF NOT EXISTS idx_fqdn_resources_tenant_name ON fqdn_resources(tenant_id, name);
+CREATE INDEX IF NOT EXISTS idx_passkeys_user_id ON passkeys(user_id);
+CREATE INDEX IF NOT EXISTS idx_web_sessions_user_id ON web_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_web_sessions_expires_at ON web_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user_id ON password_reset_tokens(user_id);
+CREATE INDEX IF NOT EXISTS idx_enrollment_tokens_tenant_id ON enrollment_tokens(tenant_id);
+CREATE INDEX IF NOT EXISTS idx_jit_requests_tenant_id ON jit_requests(tenant_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_wg_static_configs_tenant_ip ON wg_static_configs(tenant_id, overlay_ip);
+CREATE INDEX IF NOT EXISTS idx_roles_tenant_id ON roles(tenant_id);

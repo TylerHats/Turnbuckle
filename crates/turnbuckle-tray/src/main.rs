@@ -26,7 +26,7 @@ struct Args {
 }
 
 #[cfg(target_os = "linux")]
-fn load_tray_argb_icon(state_dir: &PathBuf, theme_mode: ThemeMode) -> (i32, i32, Vec<u8>) {
+fn load_tray_argb_icon(state_dir: &std::path::Path, theme_mode: ThemeMode) -> (i32, i32, Vec<u8>) {
     let use_dark_icon_on_light_panel = match theme_mode {
         ThemeMode::Light => true,
         ThemeMode::Dark => false,
@@ -148,7 +148,9 @@ fn send_os_notification(app_name: &str, title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
         let _ = std::process::Command::new("notify-send")
-            .args([format!("{app_name}: {title}").as_str(), body])
+            .arg("--")
+            .arg(format!("{app_name}: {title}"))
+            .arg(body)
             .spawn();
     }
     #[cfg(target_os = "macos")]
@@ -587,8 +589,9 @@ mod windows_tray {
         nid.uFlags = NIF_ICON | NIF_TIP;
         nid.hIcon = hicon;
         let tip_w = to_wide(&tip);
-        let copy_len = tip_w.len().min(nid.szTip.len());
+        let copy_len = tip_w.len().min(nid.szTip.len().saturating_sub(1));
         nid.szTip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
+        nid.szTip[nid.szTip.len() - 1] = 0;
         if let Some((title, body)) = st.pending_notice.lock().unwrap().take() {
             nid.uFlags |= NIF_INFO;
             nid.dwInfoFlags = NIIF_INFO;
@@ -875,8 +878,9 @@ mod windows_tray {
             nid.uCallbackMessage = WM_TRAY_ICON;
             nid.hIcon = hicon;
             let tip_w = to_wide(&init_tip);
-            let copy_len = tip_w.len().min(nid.szTip.len());
+            let copy_len = tip_w.len().min(nid.szTip.len().saturating_sub(1));
             nid.szTip[..copy_len].copy_from_slice(&tip_w[..copy_len]);
+            nid.szTip[nid.szTip.len() - 1] = 0;
             let added = Shell_NotifyIconW(NIM_ADD, &nid);
             if added == 0 {
                 tracing::warn!("Shell_NotifyIconW(NIM_ADD) failed");

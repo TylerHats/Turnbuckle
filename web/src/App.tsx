@@ -44,12 +44,25 @@ export const App: React.FC = () => {
   const [view, setView] = useState<'self' | 'tenant' | 'admin' | 'downloads' | 'device-auth'>('self');
   const [activeTenantId, setActiveTenantId] = useState<string>('');
   const [loading, setLoading] = useState(true);
+  const [initError, setInitError] = useState<string | null>(null);
+  const brandingRef = React.useRef(branding);
+  brandingRef.current = branding;
 
   const path = window.location.pathname;
   const prekeyedMatch = path.match(/^\/download\/t\/([^/]+)/);
+  const [resetFlowActive, setResetFlowActive] = useState(
+    () => path.startsWith('/reset-password') && new URLSearchParams(window.location.search).has('token')
+  );
+  const canViewTenantConsole = Boolean(
+    user &&
+      activeTenantId &&
+      (user.is_global_admin ||
+        memberships.find((m) => m.tenant_id === activeTenantId)?.permissions.includes('tenant_settings_read'))
+  );
 
   async function refreshSessionAndHealth() {
     setLoading(true);
+    setInitError(null);
     try {
       const [h, b] = await Promise.all([
         apiFetch<{ oobe_completed: boolean }>('/health'),
@@ -69,8 +82,11 @@ export const App: React.FC = () => {
             setUser(me.user);
             setMemberships(me.memberships);
             setPasskeys(me.passkeys || []);
-            if (!activeTenantId && me.memberships.length > 0) {
+            const stillValid = me.memberships.some((m) => m.tenant_id === activeTenantId);
+            if ((!activeTenantId || !stillValid) && me.memberships.length > 0) {
               setActiveTenantId(me.memberships[0].tenant_id);
+            } else if (me.memberships.length === 0) {
+              setActiveTenantId('');
             }
             if (path.startsWith('/device-auth')) setView('device-auth');
           } catch {
@@ -78,6 +94,8 @@ export const App: React.FC = () => {
           }
         }
       }
+    } catch (e: any) {
+      setInitError(e?.message || 'Unable to connect to Turnbuckle server.');
     } finally {
       setLoading(false);
     }
@@ -86,10 +104,28 @@ export const App: React.FC = () => {
   useEffect(() => {
     refreshSessionAndHealth();
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
-    const listener = () => applyBrandingToDocument(branding);
+    const listener = () => applyBrandingToDocument(brandingRef.current);
     mq.addEventListener('change', listener);
     return () => mq.removeEventListener('change', listener);
   }, []);
+
+  if (initError) {
+    return (
+      <div className="min-h-screen flex items-center justify-center p-6">
+        <div className="max-w-md w-full tb-glass rounded-2xl p-6 space-y-3 text-center">
+          <div className="text-base font-semibold text-red-600 dark:text-red-400">Connection Error</div>
+          <div className="text-xs opacity-75">{initError}</div>
+          <button
+            type="button"
+            onClick={refreshSessionAndHealth}
+            className="px-4 py-2 rounded-lg tb-btn-primary text-xs font-semibold"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (loading || oobeCompleted === null) {
     return <div className="min-h-screen flex items-center justify-center text-sm opacity-75">Loading {branding.app_name}...</div>;
@@ -117,23 +153,30 @@ export const App: React.FC = () => {
     );
   }
 
-  const resetTokenPresent =
-    path.startsWith('/reset-password') && new URLSearchParams(window.location.search).has('token');
-  if (resetTokenPresent) {
-    return (
-      <LoginPage
-        branding={branding}
-        onSuccess={refreshSessionAndHealth}
-        onGoDownloads={() => setView('downloads')}
-      />
-    );
-  }
-
   if (view === 'downloads' || (!user && path.startsWith('/download'))) {
     return (
       <Suspense fallback={pageFallback}>
-        <PublicDownloadPage onBackToLogin={() => { window.history.pushState({}, '', '/'); setView('self'); }} />
+        <PublicDownloadPage
+          backLabel={user ? 'Back to Portal' : 'Sign In'}
+          onBackToLogin={() => {
+            window.history.pushState({}, '', '/');
+            setView('self');
+          }}
+        />
       </Suspense>
+    );
+  }
+
+  if (resetFlowActive) {
+    return (
+      <LoginPage
+        branding={branding}
+        onSuccess={() => {
+          setResetFlowActive(false);
+          refreshSessionAndHealth();
+        }}
+        onGoDownloads={() => setView('downloads')}
+      />
     );
   }
 
@@ -155,9 +198,19 @@ export const App: React.FC = () => {
           <span className="font-bold text-lg tracking-tight">{branding.app_name}</span>
           {memberships.length > 0 && (
             <select
+              aria-label="Active tenant workspace"
               className="tb-input text-xs py-1 max-w-[180px]"
               value={activeTenantId}
-              onChange={(e) => setActiveTenantId(e.target.value)}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setActiveTenantId(nextId);
+                const nextCanView =
+                  user.is_global_admin ||
+                  memberships.find((m) => m.tenant_id === nextId)?.permissions.includes('tenant_settings_read');
+                if (view === 'tenant' && !nextCanView) {
+                  setView('self');
+                }
+              }}
             >
               {memberships.map((m) => (
                 <option key={m.tenant_id} value={m.tenant_id}>{m.tenant_name}</option>
@@ -167,28 +220,36 @@ export const App: React.FC = () => {
         </div>
 
         <nav className="flex flex-wrap items-center gap-1.5">
-          <button onClick={() => setView('self')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${view === 'self' ? 'tb-btn-primary' : 'hover:bg-slate-500/10'}`}>
+          <button type="button" onClick={() => setView('self')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${view === 'self' ? 'tb-btn-primary' : 'hover:bg-slate-500/10'}`}>
             <UserCheck className="w-3.5 h-3.5" /> Self-Service
           </button>
-          {activeTenantId && (
-            <button onClick={() => setView('tenant')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${view === 'tenant' ? 'tb-btn-primary' : 'hover:bg-slate-500/10'}`}>
+          {activeTenantId && (user.is_global_admin || memberships.find((m) => m.tenant_id === activeTenantId)?.permissions.includes('tenant_settings_read')) && (
+            <button type="button" onClick={() => setView('tenant')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${view === 'tenant' ? 'tb-btn-primary' : 'hover:bg-slate-500/10'}`}>
               <Building className="w-3.5 h-3.5" /> Tenant Console
             </button>
           )}
           {user.is_global_admin && (
-            <button onClick={() => setView('admin')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${view === 'admin' ? 'tb-btn-primary' : 'hover:bg-slate-500/10'}`}>
+            <button type="button" onClick={() => setView('admin')} className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${view === 'admin' ? 'tb-btn-primary' : 'hover:bg-slate-500/10'}`}>
               <Settings className="w-3.5 h-3.5" /> System Admin
             </button>
           )}
-          <button onClick={() => setView('downloads')} className="px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 hover:bg-slate-500/10">
+          <button type="button" onClick={() => setView('downloads')} className="px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 hover:bg-slate-500/10">
             <Download className="w-3.5 h-3.5" /> Downloads
           </button>
           <button
+            type="button"
             onClick={async () => {
-              await apiFetch('/auth/logout', { method: 'POST' });
-              setUser(null);
+              try {
+                await apiFetch('/auth/logout', { method: 'POST' });
+              } finally {
+                setUser(null);
+                setMemberships([]);
+                setPasskeys([]);
+                setActiveTenantId('');
+                setView('self');
+              }
             }}
-            className="px-3 py-1.5 rounded-lg text-xs font-medium text-red-400 hover:bg-red-500/10 flex items-center gap-1"
+            className="px-3 py-1.5 rounded-lg text-xs font-medium text-red-600 dark:text-red-400 hover:bg-red-500/10 flex items-center gap-1"
           >
             <LogOut className="w-3.5 h-3.5" /> Sign Out
           </button>
@@ -199,7 +260,9 @@ export const App: React.FC = () => {
         <Suspense fallback={<div className="py-12 text-center text-sm opacity-75">Loading view...</div>}>
           {view === 'device-auth' && <DeviceAuthPage memberships={memberships} />}
           {view === 'self' && <SelfServicePage user={user} memberships={memberships} passkeys={passkeys} onRefreshMe={refreshSessionAndHealth} />}
-          {view === 'tenant' && activeTenantId && <TenantConsole tenantId={activeTenantId} />}
+          {view === 'tenant' && canViewTenantConsole && (
+            <TenantConsole key={activeTenantId} tenantId={activeTenantId} />
+          )}
           {view === 'admin' && user.is_global_admin && (
             <SystemAdmin
               onBrandingChanged={(b) => {

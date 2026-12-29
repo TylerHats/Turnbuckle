@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS tenants (
     dns_policy_json TEXT NOT NULL,
     posture_policy_json TEXT NOT NULL,
     branding_override_json TEXT,
-    max_devices INTEGER NOT NULL DEFAULT 500,
+    max_devices BIGINT NOT NULL DEFAULT 500,
     created_at TEXT NOT NULL
 );
 
@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS users (
     totp_secret_enc TEXT,
     totp_enabled INTEGER NOT NULL DEFAULT 0,
     recovery_codes_json TEXT,
-    token_version INTEGER NOT NULL DEFAULT 1,
+    token_version BIGINT NOT NULL DEFAULT 1,
     disabled INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
@@ -108,8 +108,8 @@ CREATE TABLE IF NOT EXISTS enrollment_tokens (
     label TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,
     token_ciphertext_enc TEXT NOT NULL,
-    max_uses INTEGER NOT NULL DEFAULT 1,
-    use_count INTEGER NOT NULL DEFAULT 0,
+    max_uses BIGINT NOT NULL DEFAULT 1,
+    use_count BIGINT NOT NULL DEFAULT 0,
     auto_approve INTEGER NOT NULL DEFAULT 0,
     allow_escape INTEGER NOT NULL DEFAULT 0,
     allow_exit INTEGER NOT NULL DEFAULT 0,
@@ -132,10 +132,10 @@ CREATE TABLE IF NOT EXISTS devices (
     state TEXT NOT NULL,
     device_secret_hash TEXT NOT NULL,
     is_escape_endpoint INTEGER NOT NULL DEFAULT 0,
-    escape_priority INTEGER NOT NULL DEFAULT 100,
+    escape_priority BIGINT NOT NULL DEFAULT 100,
     advertised_routes_json TEXT NOT NULL DEFAULT '[]',
     is_exit_node INTEGER NOT NULL DEFAULT 0,
-    exit_priority INTEGER NOT NULL DEFAULT 100,
+    exit_priority BIGINT NOT NULL DEFAULT 100,
     selected_exit_node_id TEXT,
     tags_json TEXT NOT NULL DEFAULT '[]',
     last_seen_at TEXT,
@@ -178,7 +178,7 @@ CREATE TABLE IF NOT EXISTS device_auth_requests (
 CREATE TABLE IF NOT EXISTS acl_rules (
     id TEXT PRIMARY KEY NOT NULL,
     tenant_id TEXT NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
-    priority INTEGER NOT NULL DEFAULT 100,
+    priority BIGINT NOT NULL DEFAULT 100,
     action TEXT NOT NULL,
     src_selector_json TEXT NOT NULL,
     dst_selector_json TEXT NOT NULL,
@@ -207,7 +207,7 @@ CREATE TABLE IF NOT EXISTS jit_requests (
     user_id TEXT NOT NULL,
     device_id TEXT NOT NULL,
     resource_id TEXT NOT NULL,
-    duration_secs INTEGER NOT NULL,
+    duration_secs BIGINT NOT NULL,
     reason TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending',
     approved_by TEXT,

@@ -1,11 +1,14 @@
 //! SIEM / Webhook (JSON, CEF, Slack, Teams, Discord) and SMTP security alert dispatcher.
 
 use chrono::Utc;
-use turnbuckle_crypto::SecretVault;
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use turnbuckle_db::AuditLogRecord;
 
 use crate::services::smtp;
-use crate::state::{AppState, SiemSettings, SmtpSettings};
+use crate::state::{validate_outbound_url, AppState, SiemSettings, SmtpSettings};
+
+type HmacSha256 = Hmac<Sha256>;
 
 pub fn dispatch_audit_alert(state: AppState, record: AuditLogRecord) {
     tokio::spawn(async move {
@@ -27,10 +30,14 @@ pub fn dispatch_audit_alert(state: AppState, record: AuditLogRecord) {
         }
 
         if siem.webhook_enabled && !siem.webhook_url.trim().is_empty() {
+            let Ok(url) = validate_outbound_url(siem.webhook_url.trim(), false, false) else {
+                tracing::warn!("Blocked unsafe SIEM webhook URL");
+                return;
+            };
             let payload = format_webhook_payload(&siem.webhook_format, &record);
-            let mut req = state.http_client.post(siem.webhook_url.trim());
+            let mut req = state.http_client.post(url);
             if !siem.webhook_secret.trim().is_empty() {
-                let sig = sign_webhook_payload(&state.vault, &siem.webhook_secret, &payload);
+                let sig = sign_webhook_payload(siem.webhook_secret.trim(), &payload);
                 req = req.header("X-Turnbuckle-Signature", sig);
             }
             let _ = req
@@ -65,12 +72,12 @@ pub fn dispatch_audit_alert(state: AppState, record: AuditLogRecord) {
     });
 }
 
-fn sign_webhook_payload(vault: &SecretVault, _secret: &str, body: &str) -> String {
-    format!(
-        "t={},v1={}",
-        Utc::now().timestamp(),
-        vault.hmac_sha256_hex("siem-webhook", body.as_bytes())
-    )
+fn sign_webhook_payload(secret: &str, body: &str) -> String {
+    let ts = Utc::now().timestamp();
+    let msg = format!("{ts}.{body}");
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(secret.as_bytes()).expect("HMAC key valid");
+    mac.update(msg.as_bytes());
+    format!("t={ts},v1={}", hex::encode(mac.finalize().into_bytes()))
 }
 
 fn format_webhook_payload(fmt: &str, r: &AuditLogRecord) -> String {

@@ -1,6 +1,8 @@
-#define AppVersion GetEnv("APP_VERSION")
+#ifndef AppVersion
+  #define AppVersion GetEnv("APP_VERSION")
+#endif
 #if AppVersion == ""
-  #define AppVersion "1.0.0"
+  #define AppVersion "1.1.0"
 #endif
 
 [Setup]
