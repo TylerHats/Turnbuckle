@@ -41,7 +41,7 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
 FROM debian:trixie-slim
 ARG TURNBUCKLE_GIT_COMMIT=dev
 LABEL org.opencontainers.image.source="https://github.com/TylerHats/Turnbuckle" \
-      org.opencontainers.image.licenses="GPL-3.0-or-later" \
+      org.opencontainers.image.licenses="AGPL-3.0-or-later" \
       org.opencontainers.image.revision="${TURNBUCKLE_GIT_COMMIT}"
 
 RUN apt-get update && apt-get upgrade -y --no-install-recommends && apt-get install -y --no-install-recommends \

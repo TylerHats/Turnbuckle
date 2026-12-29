@@ -2,7 +2,7 @@ Name:           turnbuckle-agent
 Version:        %{_tb_version}
 Release:        1%{?dist}
 Summary:        Turnbuckle Multi-Tenant Enterprise WireGuard VPN Agent & Tray
-License:        GPL-3.0-or-later
+License:        AGPL-3.0-or-later
 Requires:       wireguard-tools, iproute
 
 %description

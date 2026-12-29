@@ -18,7 +18,7 @@ BEGIN
       VALUE "FileDescription", "Turnbuckle White-Labeled System Tray"
       VALUE "FileVersion", "1.1.0.0"
       VALUE "InternalName", "turnbuckle-tray.exe"
-      VALUE "LegalCopyright", "GPL-3.0-or-later"
+      VALUE "LegalCopyright", "Copyright (C) 2026 Tyler Hatfield (AGPL-3.0-or-later)"
       VALUE "OriginalFilename", "turnbuckle-tray.exe"
       VALUE "ProductName", "Turnbuckle"
       VALUE "ProductVersion", "1.1.0.0"
