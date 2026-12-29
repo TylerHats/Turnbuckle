@@ -241,7 +241,7 @@ pub async fn store_agent_slot_binary(
     let download_url = if os == "macos" {
         format!("{base}/api/public/download/raw-pkg/{os}/{arch}")
     } else {
-        format!("{base}/api/public/download/file/{os}/{arch}")
+        format!("{base}/api/agent/ota/{os}/{arch}")
     };
     state
         .hub
@@ -534,7 +534,7 @@ pub async fn push_device_ota_recovery(state: &AppState, device_id: &str, mandato
     let download_url = if dev.os == "macos" {
         format!("{base}/api/public/download/raw-pkg/{}/{}", slot.os, slot.arch)
     } else {
-        format!("{base}/api/public/download/file/{}/{}", slot.os, slot.arch)
+        format!("{base}/api/agent/ota/{}/{}", slot.os, slot.arch)
     };
     state
         .hub

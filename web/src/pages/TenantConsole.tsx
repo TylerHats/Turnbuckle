@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import {
-  Network, Users, Ticket, Clock, Globe, Sliders, ShieldAlert, FileCheck2, Copy, Trash2, CheckCircle2, Download, RefreshCw
+  Network, Users, Ticket, Clock, Globe, Sliders, ShieldAlert, FileCheck2, Trash2, CheckCircle2, Download, RefreshCw
 } from 'lucide-react';
-import { apiFetch } from '../api';
+import { apiFetch, csvCell, randomId } from '../api';
 import type { DeviceRecord, TenantRecord } from '../types';
 import { VisualOrCodeEditor } from '../components/VisualOrCodeEditor';
 import { ModalDialog } from '../components/ModalDialog';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 
 const TENANT_ROLE_PERMISSIONS = [
   'tenant_settings_read',
@@ -74,6 +75,13 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
   const [audits, setAudits] = useState<any[]>([]);
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [confirmState, setConfirmState] = useState<{ open: boolean; title: string; description: string; onConfirm: () => void }>({
+    open: false,
+    title: '',
+    description: '',
+    onConfirm: () => {}
+  });
 
   // Forms & filters
   const [devSearch, setDevSearch] = useState('');
@@ -135,26 +143,31 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
   const [fqdnEscapeId, setFqdnEscapeId] = useState('');
 
   async function loadTenantData() {
-    const [t, d, u, r, tk, a, res, j, au] = await Promise.all([
-      apiFetch<TenantRecord>(`/tenants/${tenantId}`),
-      apiFetch<{ device: DeviceRecord; online: boolean }[]>(`/tenants/${tenantId}/devices`).catch(() => []),
-      apiFetch<any[]>(`/tenants/${tenantId}/users`).catch(() => []),
-      apiFetch<any[]>(`/tenants/${tenantId}/roles`).catch(() => []),
-      apiFetch<any[]>(`/tenants/${tenantId}/enrollment-tokens`).catch(() => []),
-      apiFetch<any[]>(`/tenants/${tenantId}/acls`).catch(() => []),
-      apiFetch<any[]>(`/tenants/${tenantId}/resources`).catch(() => []),
-      apiFetch<any[]>(`/tenants/${tenantId}/jit`).catch(() => []),
-      apiFetch<any[]>(`/tenants/${tenantId}/audit`).catch(() => [])
-    ]);
-    setTenant(t);
-    setDevices(d);
-    setUsers(u);
-    setRoles(r);
-    setTokens(tk);
-    setAcls(a);
-    setResources(res);
-    setJits(j);
-    setAudits(au);
+    setLoadError(null);
+    try {
+      const [t, d, u, r, tk, a, res, j, au] = await Promise.all([
+        apiFetch<TenantRecord>(`/tenants/${tenantId}`),
+        apiFetch<{ device: DeviceRecord; online: boolean }[]>(`/tenants/${tenantId}/devices`).catch(() => []),
+        apiFetch<any[]>(`/tenants/${tenantId}/users`).catch(() => []),
+        apiFetch<any[]>(`/tenants/${tenantId}/roles`).catch(() => []),
+        apiFetch<any[]>(`/tenants/${tenantId}/enrollment-tokens`).catch(() => []),
+        apiFetch<any[]>(`/tenants/${tenantId}/acls`).catch(() => []),
+        apiFetch<any[]>(`/tenants/${tenantId}/resources`).catch(() => []),
+        apiFetch<any[]>(`/tenants/${tenantId}/jit`).catch(() => []),
+        apiFetch<any[]>(`/tenants/${tenantId}/audit`).catch(() => [])
+      ]);
+      setTenant(t);
+      setDevices(d);
+      setUsers(u);
+      setRoles(r);
+      setTokens(tk);
+      setAcls(a);
+      setResources(res);
+      setJits(j);
+      setAudits(au);
+    } catch (e: any) {
+      setLoadError(e?.message || 'Failed to load tenant workspace.');
+    }
   }
 
   useEffect(() => {
@@ -200,7 +213,20 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
     loadTenantData();
   }
 
-  if (!tenant) return <div className="p-8 text-sm opacity-75">Loading tenant workspace...</div>;
+  if (!tenant) {
+    return (
+      <div className="p-8 space-y-3">
+        {loadError ? (
+          <div className="p-3 rounded-lg bg-red-500/15 border border-red-500/40 text-red-600 dark:text-red-400 text-xs flex items-center justify-between gap-2">
+            <span>{loadError}</span>
+            <button type="button" onClick={loadTenantData} className="px-2.5 py-1 rounded bg-red-600 text-white font-medium">Retry</button>
+          </div>
+        ) : (
+          <div className="text-sm opacity-75">Loading tenant workspace...</div>
+        )}
+      </div>
+    );
+  }
 
   const tabs = [
     { id: 'devices', label: 'Topology & Devices', icon: Network },
@@ -378,7 +404,26 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
                         <button onClick={() => updateDevice(device.id, { state: 'active' })} className="px-2 py-1 rounded bg-emerald-500/20 text-emerald-400">Approve</button>
                       )}
                       {device.state !== 'revoked' && (
-                        <button onClick={() => updateDevice(device.id, { state: 'revoked' })} className="px-2 py-1 rounded bg-amber-500/20 text-amber-400">Revoke</button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmState({
+                            open: true,
+                            title: 'Revoke Device',
+                            description: `Revoke "${device.name}" (${device.overlay_ip})? It will lose VPN access immediately.`,
+                            onConfirm: async () => {
+                              setErr(null);
+                              try {
+                                await updateDevice(device.id, { state: 'revoked' });
+                                setMsg(`Revoked device ${device.name}.`);
+                              } catch (e: any) {
+                                setErr(e?.message || 'Failed to revoke device.');
+                              }
+                            }
+                          })}
+                          className="px-2 py-1 rounded bg-amber-500/20 text-amber-400"
+                        >
+                          Revoke
+                        </button>
                       )}
                       <button
                         type="button"
@@ -396,7 +441,26 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
                       >
                         <RefreshCw className="w-3 h-3" /> OTA
                       </button>
-                      <button onClick={() => apiFetch(`/tenants/${tenantId}/devices/${device.id}`, { method: 'DELETE' }).then(loadTenantData)} className="text-red-400">
+                      <button
+                        type="button"
+                        aria-label={`Delete device ${device.name}`}
+                        onClick={() => setConfirmState({
+                          open: true,
+                          title: 'Delete Device',
+                          description: `Permanently remove "${device.name}" (${device.overlay_ip}) from this tenant?`,
+                          onConfirm: async () => {
+                            setErr(null);
+                            try {
+                              await apiFetch(`/tenants/${tenantId}/devices/${device.id}`, { method: 'DELETE' });
+                              setMsg(`Deleted device ${device.name}.`);
+                              await loadTenantData();
+                            } catch (e: any) {
+                              setErr(e?.message || 'Failed to delete device.');
+                            }
+                          }
+                        })}
+                        className="text-red-400"
+                      >
                         <Trash2 className="w-4 h-4" />
                       </button>
                     </td>
@@ -539,7 +603,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {Object.entries(createdTokenRes.download_urls).map(([k, url]) => (
                   <a key={k} href={String(url)} className="p-2 rounded bg-slate-900/50 hover:bg-slate-900/80 flex items-center justify-between">
-                    <span>Download {k}</span> <Copy className="w-3.5 h-3.5" />
+                    <span>Download {k}</span> <Download className="w-3.5 h-3.5" />
                   </a>
                 ))}
               </div>
@@ -558,7 +622,27 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
                     <a href={`${prekeyed_base}/windows/amd64`} className="px-2.5 py-1 rounded bg-sky-500/20 text-sky-400">Win EXE</a>
                   )}
                   {!token.revoked_at && (
-                    <button onClick={() => apiFetch(`/tenants/${tenantId}/enrollment-tokens/${token.id}`, { method: 'DELETE' }).then(loadTenantData)} className="text-red-400 hover:underline">Revoke</button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmState({
+                        open: true,
+                        title: 'Revoke Enrollment Token',
+                        description: `Revoke pre-keyed token "${token.label}"? Its download links will stop working immediately.`,
+                        onConfirm: async () => {
+                          setErr(null);
+                          try {
+                            await apiFetch(`/tenants/${tenantId}/enrollment-tokens/${token.id}`, { method: 'DELETE' });
+                            setMsg(`Revoked token ${token.label}.`);
+                            await loadTenantData();
+                          } catch (e: any) {
+                            setErr(e?.message || 'Failed to revoke token.');
+                          }
+                        }
+                      })}
+                      className="text-red-400 hover:underline"
+                    >
+                      Revoke
+                    </button>
                   )}
                 </div>
               </div>
@@ -719,7 +803,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
                     onClick={() => {
                       if (!newDnsHostname.trim() || !newDnsValue.trim()) return;
                       const rec = {
-                        id: crypto.randomUUID(),
+                        id: randomId(),
                         hostname: newDnsHostname.trim(),
                         record_type: newDnsType,
                         value: newDnsValue.trim(),
@@ -769,7 +853,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
                     onClick={() => {
                       if (!newRuleName.trim() || !newRulePattern.trim()) return;
                       const rule = {
-                        id: crypto.randomUUID(),
+                        id: randomId(),
                         name: newRuleName.trim(),
                         match_type: newRuleType,
                         pattern: newRulePattern.trim(),
@@ -817,12 +901,13 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
               ['jit_temporary_access', 'Just-In-Time (JIT) Temporary Access Workflow'],
               ['standard_wg_config_export', 'Manual WireGuard Config & QR Export'],
               ['audit_logs_siem_alerts', 'Tenant Audit Logs & SIEM Alerts'],
-              ['self_service_password_reset', 'Self-Service Email Password Resets']
+              ['self_service_password_reset', 'Self-Service Email Password Resets'],
+              ['local_ipc_allowed', 'Allow Local IPC v1 (SyncCrest / local integrations when enabled globally)']
             ] as const).map(([key, label]) => (
               <label key={key} className="flex items-center gap-2.5 p-3 rounded-xl border border-slate-500/20 cursor-pointer">
                 <input
                   type="checkbox"
-                  checked={tenant.modules[key]}
+                  checked={tenant.modules[key] ?? true}
                   onChange={(e) => setTenant({ ...tenant, modules: { ...tenant.modules, [key]: e.target.checked } })}
                 />
                 <span>{label}</span>
@@ -874,7 +959,27 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
             {resources.map((r) => (
               <div key={r.id} className="flex items-center justify-between text-xs p-2.5 rounded-lg border border-slate-500/20">
                 <span><strong>{r.name}</strong> · <code>{r.fqdn_pattern}</code> (ports: {r.ports.join(', ')})</span>
-                <button onClick={() => apiFetch(`/tenants/${tenantId}/resources/${r.id}`, { method: 'DELETE' }).then(loadTenantData)} className="text-red-400">Delete</button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmState({
+                    open: true,
+                    title: 'Delete Resource',
+                    description: `Remove private app resource "${r.name}" (${r.fqdn_pattern})?`,
+                    onConfirm: async () => {
+                      setErr(null);
+                      try {
+                        await apiFetch(`/tenants/${tenantId}/resources/${r.id}`, { method: 'DELETE' });
+                        setMsg(`Deleted resource ${r.name}.`);
+                        await loadTenantData();
+                      } catch (e: any) {
+                        setErr(e?.message || 'Failed to delete resource.');
+                      }
+                    }
+                  })}
+                  className="text-red-400"
+                >
+                  Delete
+                </button>
               </div>
             ))}
           </div>
@@ -981,7 +1086,27 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
                   <strong>[{a.priority}] {a.action.toUpperCase()}</strong> — {a.description} ·{' '}
                   <code className="font-mono">{JSON.stringify(a.src_selector)} → {JSON.stringify(a.dst_selector)}</code> ({(a.ports || ['*']).join(',')})
                 </span>
-                <button onClick={() => apiFetch(`/tenants/${tenantId}/acls/${a.id}`, { method: 'DELETE' }).then(loadTenantData)} className="text-red-400">Delete</button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmState({
+                    open: true,
+                    title: 'Delete ACL Rule',
+                    description: `Delete Zero-Trust ACL rule [${a.priority}] "${a.description}"?`,
+                    onConfirm: async () => {
+                      setErr(null);
+                      try {
+                        await apiFetch(`/tenants/${tenantId}/acls/${a.id}`, { method: 'DELETE' });
+                        setMsg('ACL rule deleted.');
+                        await loadTenantData();
+                      } catch (e: any) {
+                        setErr(e?.message || 'Failed to delete ACL rule.');
+                      }
+                    }
+                  })}
+                  className="text-red-400"
+                >
+                  Delete
+                </button>
               </div>
             ))}
             {jits.map((j) => (
@@ -1055,7 +1180,7 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
         const exportTenantAudit = (fmt: 'csv' | 'json') => {
           const content = fmt === 'json'
             ? JSON.stringify(filteredAudits, null, 2)
-            : ['seq,created_at,action,actor_email,target_type,target_id', ...filteredAudits.map((a) => `${a.seq},"${a.created_at}","${a.action}","${a.actor_email || 'system'}","${a.target_type}","${a.target_id || ''}"`)].join('\n');
+            : ['seq,created_at,action,actor_email,target_type,target_id', ...filteredAudits.map((a) => [csvCell(a.seq), csvCell(a.created_at), csvCell(a.action), csvCell(a.actor_email || 'system'), csvCell(a.target_type), csvCell(a.target_id || '')].join(','))].join('\n');
           const blob = new Blob([content], { type: fmt === 'json' ? 'application/json' : 'text/csv' });
           const url = URL.createObjectURL(blob);
           const link = document.createElement('a');
@@ -1140,6 +1265,17 @@ export const TenantConsole: React.FC<Props> = ({ tenantId }) => {
           </div>
         </form>
       </ModalDialog>
+      <ConfirmDialog
+        open={confirmState.open}
+        title={confirmState.title}
+        description={confirmState.description}
+        onCancel={() => setConfirmState((s) => ({ ...s, open: false }))}
+        onConfirm={() => {
+          const fn = confirmState.onConfirm;
+          setConfirmState((s) => ({ ...s, open: false }));
+          fn();
+        }}
+      />
     </div>
   );
 };

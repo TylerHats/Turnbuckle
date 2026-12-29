@@ -144,7 +144,7 @@ pub async fn list_users(
     let mut users = state.db.list_users().await.unwrap_or_default();
     if let Some(f) = q.filter.as_deref() {
         // Basic RFC 7644 equality filter support: userName eq "alice@example.com"
-        if let Some((_, rhs)) = f.split_once("eq") {
+        if let Some((_, rhs)) = f.split_once(" eq ") {
             let needle = rhs.trim().trim_matches('"').trim_matches('\'').to_lowercase();
             users.retain(|u| u.email.to_lowercase() == needle);
         }

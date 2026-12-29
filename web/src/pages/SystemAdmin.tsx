@@ -1,11 +1,23 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Building2, GitMerge, Radio, ShieldCheck, Palette, Mail, FileSignature, HardDrive, RefreshCw, KeyRound, Activity, Download, Upload, Server
+  Building2, GitMerge, Radio, ShieldCheck, Palette, Mail, FileSignature, HardDrive, RefreshCw, KeyRound, Activity, Download, Upload, Server, Terminal
 } from 'lucide-react';
-import { ApiError, apiFetch } from '../api';
-import type { BrandingConfig, DeviceRecord, RelayNetworkConfig, TenantRecord, TrayDesignConfig } from '../types';
+import { ApiError, apiFetch, csvCell } from '../api';
+import type { BrandingConfig, DeviceRecord, LocalIpcConfig, ProxySettings, RelayNetworkConfig, TenantRecord, TrayDesignConfig } from '../types';
 import { VisualOrCodeEditor } from '../components/VisualOrCodeEditor';
 import { ModalDialog } from '../components/ModalDialog';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+
+const DEFAULT_LOCAL_IPC: LocalIpcConfig = {
+  enabled: false,
+  pipe_name: '\\\\.\\pipe\\TurnBuckle\\v1\\ipc',
+  socket_path: '/run/turnbuckle/v1/ipc.sock',
+  allowed_groups: ['Authenticated Users'],
+  unix_group: 'turnbuckle',
+  allow_check_target: true,
+  max_clients: 32,
+  revision: 1
+};
 
 const DEFAULT_TRAY_DESIGN: TrayDesignConfig = {
   show_tenant_switcher: true,
@@ -24,7 +36,13 @@ interface Props {
 }
 
 export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChanged }) => {
-  const [tab, setTab] = useState<'tenants' | 'bridges' | 'relay' | 'safety' | 'branding' | 'smtp' | 'signing' | 'backups' | 'updates' | 'oidc' | 'audit'>('tenants');
+  const [tab, setTab] = useState<'tenants' | 'bridges' | 'relay' | 'ipc' | 'safety' | 'branding' | 'smtp' | 'signing' | 'backups' | 'updates' | 'oidc' | 'audit'>('tenants');
+  const [confirmState, setConfirmState] = useState<{ open: boolean; title: string; description: string; onConfirm: () => void }>({
+    open: false,
+    title: '',
+    description: '',
+    onConfirm: () => {}
+  });
   const [overview, setOverview] = useState<any>(null);
   const [tenants, setTenants] = useState<TenantRecord[]>([]);
   const [bridges, setBridges] = useState<any[]>([]);
@@ -157,27 +175,82 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
 
   useEffect(() => {
     if (bridgeScope !== 'device') return;
+    const unwrapDevices = (list: any[]): DeviceRecord[] =>
+      (Array.isArray(list) ? list : []).map((item: any) => (item?.device ? item.device : item));
     if (bridgeSrc) {
-      apiFetch<DeviceRecord[]>(`/tenants/${bridgeSrc}/devices`)
-        .then((list) => {
+      apiFetch<any[]>(`/tenants/${bridgeSrc}/devices`)
+        .then((raw) => {
+          const list = unwrapDevices(raw);
           setBridgeSrcDevices(list);
-          if (list[0]) setBridgeSrcDeviceId(list[0].id);
+          setBridgeSrcDeviceId(list[0]?.id || '');
         })
-        .catch(() => setBridgeSrcDevices([]));
+        .catch(() => {
+          setBridgeSrcDevices([]);
+          setBridgeSrcDeviceId('');
+        });
     }
     if (bridgeDst) {
-      apiFetch<DeviceRecord[]>(`/tenants/${bridgeDst}/devices`)
-        .then((list) => {
+      apiFetch<any[]>(`/tenants/${bridgeDst}/devices`)
+        .then((raw) => {
+          const list = unwrapDevices(raw);
           setBridgeDstDevices(list);
-          if (list[0]) setBridgeDstDeviceId(list[0].id);
+          setBridgeDstDeviceId(list[0]?.id || '');
         })
-        .catch(() => setBridgeDstDevices([]));
+        .catch(() => {
+          setBridgeDstDevices([]);
+          setBridgeDstDeviceId('');
+        });
     }
   }, [bridgeScope, bridgeSrc, bridgeDst]);
 
-  if (!overview) return <div className="p-8 text-sm opacity-75">Loading System Administration...</div>;
+  const stepUpModal = (
+    <ModalDialog
+      open={stepUpOpen}
+      title="Admin Step-Up MFA Verification"
+      description="This administrative operation requires a fresh TOTP authenticator verification."
+      onClose={() => { setStepUpOpen(false); setStepUpCode(''); pendingRetryRef.current = null; }}
+    >
+      <form onSubmit={submitStepUp} className="space-y-3">
+        <input
+          autoFocus
+          className="tb-input font-mono tracking-widest text-center"
+          value={stepUpCode}
+          onChange={(e) => setStepUpCode(e.target.value)}
+          placeholder="6-digit TOTP code"
+          maxLength={10}
+          required
+        />
+        <div className="flex justify-end gap-2">
+          <button type="button" onClick={() => { setStepUpOpen(false); pendingRetryRef.current = null; }} className="px-3 py-1.5 rounded-lg border border-slate-500/30 text-xs">Cancel</button>
+          <button type="submit" className="px-4 py-1.5 rounded-lg tb-btn-primary text-xs font-medium">Verify & Continue</button>
+        </div>
+      </form>
+    </ModalDialog>
+  );
 
+  // Keep Step-Up MFA dialog mounted while !overview to prevent lockout deadlock on initial load.
+  if (!overview) {
+    return (
+      <div className="p-8 space-y-3">
+        {err && (
+          <div className="p-3 rounded-lg bg-red-500/15 border border-red-500/40 text-red-600 dark:text-red-400 text-xs flex items-center justify-between gap-2">
+            <span>{err}</span>
+            <button type="button" onClick={() => runWithStepUp(loadAll)} className="px-2.5 py-1 rounded bg-red-600 text-white font-medium">Retry</button>
+          </div>
+        )}
+        <div className="text-sm opacity-75">Loading System Administration...</div>
+        {stepUpModal}
+      </div>
+    );
+  }
+
+  const proxySettings: ProxySettings = overview.proxy || {
+    public_url: window.location.origin,
+    trusted_proxies: [],
+    behind_reverse_proxy: false
+  };
   const relay: RelayNetworkConfig = overview.relay;
+  const localIpc: LocalIpcConfig = { ...DEFAULT_LOCAL_IPC, ...(overview.ipc || {}) };
   const branding: BrandingConfig = {
     ...overview.branding,
     tray_design: { ...DEFAULT_TRAY_DESIGN, ...(overview.branding?.tray_design || {}) }
@@ -201,6 +274,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
     { id: 'tenants', label: 'Tenants', icon: Building2 },
     { id: 'bridges', label: 'Cross-Tenant Bridges', icon: GitMerge },
     { id: 'relay', label: 'STUN/TURN/Relay', icon: Radio },
+    { id: 'ipc', label: 'Local IPC', icon: Terminal },
     { id: 'safety', label: 'Download Protection', icon: ShieldCheck },
     { id: 'branding', label: 'Branding & Appearance', icon: Palette },
     { id: 'smtp', label: 'SMTP Mailer', icon: Mail },
@@ -219,7 +293,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
           return (
             <button
               key={n.id}
-              onClick={() => setTab(n.id)}
+              onClick={() => { setTab(n.id); setMsg(null); setErr(null); }}
               className={`px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${
                 tab === n.id ? 'tb-btn-primary shadow' : 'tb-glass opacity-80 hover:opacity-100'
               }`}
@@ -258,7 +332,23 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
             {tenants.map((t) => (
               <div key={t.id} className="p-3 rounded-xl border border-slate-500/20 flex items-center justify-between text-sm">
                 <div><strong>{t.name}</strong> ({t.slug}) · <code className="font-mono text-xs">{t.overlay_cidr}</code></div>
-                <button onClick={() => apiFetch(`/tenants/${t.id}`, { method: 'DELETE' }).then(() => { onTenantsChanged(); loadAll(); })} className="text-xs text-red-400 hover:underline">Delete</button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmState({
+                    open: true,
+                    title: 'Delete Tenant',
+                    description: `Permanently delete tenant "${t.name}" (${t.slug}) and disconnect all its endpoints? This cannot be undone.`,
+                    onConfirm: () => runWithStepUp(async () => {
+                      await apiFetch(`/tenants/${t.id}`, { method: 'DELETE' });
+                      setMsg(`Deleted tenant ${t.name}.`);
+                      onTenantsChanged();
+                      await loadAll();
+                    })
+                  })}
+                  className="text-xs text-red-400 hover:underline"
+                >
+                  Delete
+                </button>
               </div>
             ))}
           </div>
@@ -326,7 +416,18 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
           {bridges.map((b) => (
             <div key={b.id} className="p-3 rounded-xl border border-slate-500/20 flex items-center justify-between text-xs">
               <span><strong>{b.name}</strong> · {b.scope} · Ports: {(b.allowed_ports || ['*']).join(',')} · {b.expires_at ? `Expires: ${b.expires_at}` : 'Permanent'}</span>
-              <button onClick={() => runWithStepUp(async () => { await apiFetch(`/admin/bridges/${b.id}`, { method: 'DELETE' }); await loadAll(); })} className="text-red-400">Delete</button>
+              <button
+                type="button"
+                onClick={() => setConfirmState({
+                  open: true,
+                  title: 'Delete Cross-Tenant Bridge',
+                  description: `Remove bridge "${b.name}"? Connected peers will lose bridged routes immediately.`,
+                  onConfirm: () => runWithStepUp(async () => { await apiFetch(`/admin/bridges/${b.id}`, { method: 'DELETE' }); await loadAll(); })
+                })}
+                className="text-red-600 dark:text-red-400 hover:underline"
+              >
+                Delete
+              </button>
             </div>
           ))}
         </div>
@@ -348,12 +449,27 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                 />
                 Enable Built-in STUN/STUNS/TURN/TURNS (disable server-wide to point agents at External Coturn)
               </label>
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-                <input className="tb-input" value={relay.public_host} onChange={(e) => setOverview({ ...overview, relay: { ...relay, public_host: e.target.value } })} placeholder="Public Host" />
-                <input type="number" className="tb-input" value={relay.stun_port} onChange={(e) => setOverview({ ...overview, relay: { ...relay, stun_port: Number(e.target.value) } })} />
-                <input type="number" className="tb-input" value={relay.stuns_port} onChange={(e) => setOverview({ ...overview, relay: { ...relay, stuns_port: Number(e.target.value) } })} />
-                <input type="number" className="tb-input" value={relay.turn_port} onChange={(e) => setOverview({ ...overview, relay: { ...relay, turn_port: Number(e.target.value) } })} />
-                <input type="number" className="tb-input" value={relay.turns_port} onChange={(e) => setOverview({ ...overview, relay: { ...relay, turns_port: Number(e.target.value) } })} />
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+                <div>
+                  <label className="block mb-1 opacity-75">Public Host</label>
+                  <input className="tb-input" value={relay.public_host} onChange={(e) => setOverview({ ...overview, relay: { ...relay, public_host: e.target.value } })} placeholder="vpn.example.com" />
+                </div>
+                <div>
+                  <label className="block mb-1 opacity-75">STUN Port (UDP/TCP)</label>
+                  <input type="number" className="tb-input" value={relay.stun_port} onChange={(e) => setOverview({ ...overview, relay: { ...relay, stun_port: Number(e.target.value) } })} />
+                </div>
+                <div>
+                  <label className="block mb-1 opacity-75">STUNS Port (TLS)</label>
+                  <input type="number" className="tb-input" value={relay.stuns_port} onChange={(e) => setOverview({ ...overview, relay: { ...relay, stuns_port: Number(e.target.value) } })} />
+                </div>
+                <div>
+                  <label className="block mb-1 opacity-75">TURN Port (UDP)</label>
+                  <input type="number" className="tb-input" value={relay.turn_port} onChange={(e) => setOverview({ ...overview, relay: { ...relay, turn_port: Number(e.target.value) } })} />
+                </div>
+                <div>
+                  <label className="block mb-1 opacity-75">TURNS Port (TLS)</label>
+                  <input type="number" className="tb-input" value={relay.turns_port} onChange={(e) => setOverview({ ...overview, relay: { ...relay, turns_port: Number(e.target.value) } })} />
+                </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
                 <label className="flex items-center gap-2">
@@ -381,6 +497,66 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
             <button onClick={async () => { setRelayTest(await apiFetch('/admin/relay/self-test', { method: 'POST' })); }} className="px-4 py-2 rounded-lg border border-sky-500/40 text-sm">Run Live Self-Tests</button>
           </div>
           {relayTest && <pre className="text-xs p-3 rounded-lg bg-slate-900/70 text-slate-100 overflow-x-auto">{JSON.stringify(relayTest, null, 2)}</pre>}
+
+          <div className="pt-4 border-t border-slate-500/20 space-y-4">
+            <VisualOrCodeEditor
+              title="Reverse Proxy & Public URL"
+              description="Configure the canonical public HTTPS URL (used for OIDC callbacks, enrollment links, and password resets) and trusted proxy CIDRs for client IP extraction."
+              value={proxySettings}
+              onChange={(next) => setOverview({ ...overview, proxy: next })}
+            >
+              <div className="space-y-3 text-xs">
+                <div>
+                  <label className="block mb-1">Public Base URL</label>
+                  <input
+                    className="tb-input font-mono"
+                    value={proxySettings.public_url}
+                    onChange={(e) => setOverview({ ...overview, proxy: { ...proxySettings, public_url: e.target.value } })}
+                    placeholder="https://vpn.example.com"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1">Trusted Proxy CIDRs (comma-separated)</label>
+                  <input
+                    className="tb-input font-mono"
+                    value={(proxySettings.trusted_proxies || []).join(', ')}
+                    onChange={(e) => setOverview({
+                      ...overview,
+                      proxy: {
+                        ...proxySettings,
+                        trusted_proxies: e.target.value.split(',').map((s) => s.trim()).filter(Boolean)
+                      }
+                    })}
+                    placeholder="127.0.0.1/32, 10.0.0.0/8"
+                  />
+                </div>
+                <div className="flex flex-wrap gap-4">
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={!!proxySettings.behind_reverse_proxy}
+                      onChange={(e) => setOverview({ ...overview, proxy: { ...proxySettings, behind_reverse_proxy: e.target.checked } })}
+                    />
+                    Running behind reverse proxy (trust forwarded headers from listed CIDRs)
+                  </label>
+                </div>
+              </div>
+            </VisualOrCodeEditor>
+            <button
+              type="button"
+              onClick={() => runWithStepUp(async () => {
+                const updated = await apiFetch<ProxySettings>('/admin/proxy', {
+                  method: 'PUT',
+                  body: JSON.stringify(proxySettings)
+                });
+                setOverview({ ...overview, proxy: updated });
+                setMsg('Reverse proxy & public URL settings saved.');
+              })}
+              className="px-4 py-2 rounded-lg tb-btn-primary text-xs font-medium"
+            >
+              Save Proxy Settings
+            </button>
+          </div>
         </div>
       )}
 
@@ -416,7 +592,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs mb-1">Access PIN</label>
-                  <input className="tb-input" value={safety.access_pin} onChange={(e) => setOverview({ ...overview, download_safety: { ...safety, access_pin: e.target.value } })} />
+                  <input type="password" className="tb-input" value={safety.access_pin} onChange={(e) => setOverview({ ...overview, download_safety: { ...safety, access_pin: e.target.value } })} />
                 </div>
                 <div>
                   <label className="block text-xs mb-1">Turnstile Site Key</label>
@@ -572,7 +748,8 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                 accept="image/*"
                 className="hidden"
                 onChange={async (e) => {
-                  const file = e.target.files?.[0];
+                  const input = e.currentTarget;
+                  const file = input.files?.[0];
                   if (!file) return;
                   const fd = new FormData();
                   fd.append('file', file);
@@ -582,6 +759,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                     setOverview({ ...overview, branding: res.branding });
                     setMsg('Custom logo uploaded & monochrome Light/Dark tray icons generated!');
                   });
+                  input.value = '';
                 }}
               />
             </label>
@@ -754,7 +932,8 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                 type="file"
                 className="hidden"
                 onChange={async (e) => {
-                  const file = e.target.files?.[0];
+                  const input = e.currentTarget;
+                  const file = input.files?.[0];
                   if (!file) return;
                   const fd = new FormData();
                   fd.append('file', file);
@@ -762,6 +941,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                     const manifest = await apiFetch('/admin/backups/inspect', { method: 'POST', body: fd });
                     setBackupInspectRes(manifest);
                   });
+                  input.value = '';
                 }}
               />
             </label>
@@ -770,14 +950,21 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
               <input
                 type="file"
                 className="hidden"
-                onChange={async (e) => {
-                  const file = e.target.files?.[0];
+                onChange={(e) => {
+                  const input = e.currentTarget;
+                  const file = input.files?.[0];
+                  input.value = '';
                   if (!file) return;
-                  const fd = new FormData();
-                  fd.append('file', file);
-                  await runWithStepUp(async () => {
-                    await apiFetch('/admin/backups/restore', { method: 'POST', body: fd });
-                    setMsg('Backup restored! Restart service to reload database state cleanly.');
+                  setConfirmState({
+                    open: true,
+                    title: 'Restore Backup Archive',
+                    description: `Restore "${file.name}" over the live database and configuration? This replaces current state and requires a service restart.`,
+                    onConfirm: () => runWithStepUp(async () => {
+                      const fd = new FormData();
+                      fd.append('file', file);
+                      await apiFetch('/admin/backups/restore', { method: 'POST', body: fd });
+                      setMsg('Backup restored! Restart service to reload database state cleanly.');
+                    })
                   });
                 }}
               />
@@ -796,7 +983,8 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                   type="button"
                   onClick={() => runWithStepUp(async () => {
                     const res = await apiFetch<any>(`/admin/backups/verify/${encodeURIComponent(b.filename)}`, { method: 'POST' });
-                    setMsg(`Verified ${b.filename}: DB=${res.db_engine || 'ok'}, Entries=${res.verified_files || 1}`);
+                    const entries = res.manifest?.file_count ?? res.manifest?.files?.length ?? 0;
+                    setMsg(`Verified ${b.filename}: OK=${res.ok ? 'yes' : 'no'}, DB=${res.db_engine || 'ok'} (header ${res.db_header_ok ? 'ok' : 'invalid'}), Entries=${entries}`);
                   })}
                   className="text-emerald-400 hover:underline"
                 >
@@ -812,7 +1000,28 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                 >
                   Sync Off-Box
                 </button>
-                <a href={`/api/admin/backups/download/${b.filename}`} className="text-sky-400 hover:underline">Download</a>
+                <button
+                  type="button"
+                  onClick={() => runWithStepUp(async () => {
+                    const resp = await fetch(`/api/admin/backups/download/${encodeURIComponent(b.filename)}`, { credentials: 'include' });
+                    if (!resp.ok) {
+                      const txt = await resp.text();
+                      throw new Error(txt || `Download failed (HTTP ${resp.status})`);
+                    }
+                    const blob = await resp.blob();
+                    const objUrl = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = objUrl;
+                    a.download = b.filename;
+                    document.body.appendChild(a);
+                    a.click();
+                    a.remove();
+                    URL.revokeObjectURL(objUrl);
+                  })}
+                  className="text-sky-400 hover:underline"
+                >
+                  Download
+                </button>
               </div>
             </div>
           ))}
@@ -827,8 +1036,8 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
               <option value="stable">Stable (GitHub Releases + Release Notes)</option>
               <option value="alpha">Alpha (Latest main branch commit)</option>
             </select>
-            <button onClick={async () => { await apiFetch('/admin/updates', { method: 'PUT', body: JSON.stringify(overview.updater) }); setMsg('Update preferences saved.'); }} className="px-3 py-2 rounded-lg border border-sky-500/40 text-xs">Save Update Policy</button>
-            <button onClick={async () => { setUpdateCheckRes(await apiFetch('/admin/updates/check', { method: 'POST', body: JSON.stringify({ channel: overview.updater.channel }) })); }} className="px-4 py-2 rounded-lg tb-btn-primary text-xs font-medium">Check GitHub Updates</button>
+            <button onClick={() => runWithStepUp(async () => { await apiFetch('/admin/updates', { method: 'PUT', body: JSON.stringify(overview.updater) }); setMsg('Update preferences saved.'); })} className="px-3 py-2 rounded-lg border border-sky-500/40 text-xs">Save Update Policy</button>
+            <button onClick={() => runWithStepUp(async () => { setUpdateCheckRes(await apiFetch('/admin/updates/check', { method: 'POST', body: JSON.stringify({ channel: overview.updater.channel }) })); })} className="px-4 py-2 rounded-lg tb-btn-primary text-xs font-medium">Check GitHub Updates</button>
           </div>
           <div className="p-3 rounded-xl border border-slate-500/20 space-y-2 text-xs">
             <div className="font-semibold">Per-OS GitHub Release Auto-Sync vs Manual Sync</div>
@@ -844,11 +1053,11 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                 <button
                   key={osKey}
                   type="button"
-                  onClick={async () => {
+                  onClick={() => runWithStepUp(async () => {
                     const r = await apiFetch<{ results: any[] }>('/admin/updates/sync', { method: 'POST', body: JSON.stringify({ os: osKey }) });
                     setSyncResults(r.results || []);
-                    loadAll();
-                  }}
+                    await loadAll();
+                  })}
                   className="px-3 py-1.5 rounded-lg border border-sky-500/40 hover:bg-sky-500/10 capitalize"
                 >
                   Sync {osKey === 'all' ? 'All Slots' : osKey}
@@ -894,7 +1103,8 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                     type="file"
                     className="hidden"
                     onChange={async (e) => {
-                      const f = e.target.files?.[0];
+                      const input = e.currentTarget;
+                      const f = input.files?.[0];
                       if (!f) return;
                       const fd = new FormData();
                       if (slotUploadVersion.trim()) fd.append('version', slotUploadVersion.trim());
@@ -905,6 +1115,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                         setMsg(`Uploaded custom package for ${slotUploadOs}/${slotUploadArch}.`);
                         await loadAll();
                       });
+                      input.value = '';
                     }}
                   />
                 </label>
@@ -913,7 +1124,22 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
             {slots.map((s) => (
               <div key={s.slot_key} className="p-2.5 rounded-lg border border-slate-500/20 flex items-center justify-between text-xs">
                 <span>{s.os}/{s.arch} · v{s.version} {s.signed_pe ? '· Signed PE' : ''}</span>
-                <button onClick={() => apiFetch(`/admin/agent-slots/${s.os}/${s.arch}/rollback`, { method: 'POST' }).then(loadAll)} className="text-amber-400 hover:underline">Roll Back Previous</button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmState({
+                    open: true,
+                    title: 'Roll Back Agent Slot',
+                    description: `Roll back ${s.os}/${s.arch} (currently v${s.version}) to its previous binary version?`,
+                    onConfirm: () => runWithStepUp(async () => {
+                      await apiFetch(`/admin/agent-slots/${s.os}/${s.arch}/rollback`, { method: 'POST' });
+                      setMsg(`Rolled back ${s.os}/${s.arch}.`);
+                      await loadAll();
+                    })
+                  })}
+                  className="text-amber-400 hover:underline"
+                >
+                  Roll Back Previous
+                </button>
               </div>
             ))}
           </div>
@@ -957,8 +1183,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
               Require verified email claim (<code>email_verified = true</code>)
             </label>
             <button
-              onClick={async () => {
-                setErr(null);
+              onClick={() => runWithStepUp(async () => {
                 let parsedMap: Record<string, unknown> = {};
                 try {
                   parsedMap = oidcTenantMapJson.trim() ? JSON.parse(oidcTenantMapJson) : {};
@@ -981,12 +1206,18 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                     enabled: true
                   })
                 });
+                setOidcName('');
                 setOidcIssuer('');
                 setOidcClientId('');
                 setOidcSecret('');
+                setOidcScopes('openid profile email');
+                setOidcGroupClaim('groups');
+                setOidcAdminGroup('');
+                setOidcTenantMapJson('{}');
+                setOidcRequireVerifiedEmail(true);
                 setMsg('OIDC provider saved.');
-                loadAll();
-              }}
+                await loadAll();
+              })}
               className="px-4 py-2 rounded-lg tb-btn-primary text-sm"
             >
               Save OIDC Provider
@@ -1000,7 +1231,22 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
                   Claim: <code>{p.group_claim}</code> · Admin Group: <code>{p.admin_group || '-'}</code> · Tenant Map: <code>{JSON.stringify(p.tenant_group_map || {})}</code> · Verified Email: {p.require_email_verified ? 'Required' : 'Optional'}
                 </div>
               </div>
-              <button onClick={() => apiFetch(`/admin/oidc/${p.id}`, { method: 'DELETE' }).then(loadAll)} className="text-red-400">Delete</button>
+              <button
+                type="button"
+                onClick={() => setConfirmState({
+                  open: true,
+                  title: 'Delete OIDC Provider',
+                  description: `Remove OIDC provider "${p.name}"? Users relying on it will not be able to sign in via SSO.`,
+                  onConfirm: () => runWithStepUp(async () => {
+                    await apiFetch(`/admin/oidc/${p.id}`, { method: 'DELETE' });
+                    setMsg(`Deleted OIDC provider ${p.name}.`);
+                    await loadAll();
+                  })
+                })}
+                className="text-red-400"
+              >
+                Delete
+              </button>
             </div>
           ))}
 
@@ -1010,11 +1256,12 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
               <input className="tb-input max-w-xs" placeholder="Token Label (e.g. Directory SCIM)" value={scimTokName} onChange={(e) => setScimTokName(e.target.value)} />
               <button
                 type="button"
-                onClick={async () => {
+                onClick={() => runWithStepUp(async () => {
                   const res = await apiFetch<{ plaintext_token: string }>('/admin/scim/tokens', { method: 'POST', body: JSON.stringify({ name: scimTokName }) });
                   setNewScimToken(res.plaintext_token);
-                  loadAll();
-                }}
+                  setScimTokName('');
+                  await loadAll();
+                })}
                 className="px-3 py-2 rounded-lg tb-btn-primary text-xs"
               >
                 Create SCIM Token
@@ -1029,7 +1276,22 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
               <div key={t.id} className="p-2.5 rounded-lg border border-slate-500/20 flex items-center justify-between text-xs">
                 <span><strong>{t.name}</strong> · {t.revoked_at ? 'Revoked' : 'Active'}</span>
                 {!t.revoked_at && (
-                  <button onClick={() => apiFetch(`/admin/scim/tokens/${t.id}`, { method: 'DELETE' }).then(loadAll)} className="text-red-400">Revoke</button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmState({
+                      open: true,
+                      title: 'Revoke SCIM Token',
+                      description: `Revoke SCIM bearer token "${t.name}"? Directory sync using this token will stop immediately.`,
+                      onConfirm: () => runWithStepUp(async () => {
+                        await apiFetch(`/admin/scim/tokens/${t.id}`, { method: 'DELETE' });
+                        setMsg(`Revoked SCIM token ${t.name}.`);
+                        await loadAll();
+                      })
+                    })}
+                    className="text-red-400"
+                  >
+                    Revoke
+                  </button>
                 )}
               </div>
             ))}
@@ -1085,7 +1347,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
               <div className="p-3 rounded-xl border border-slate-500/20 flex flex-wrap gap-6">
                 <span>Mode: <strong className="font-mono">{overview.ha_cluster.mode}</strong></span>
                 <span>Node ID: <strong className="font-mono">{overview.ha_cluster.node_id}</strong></span>
-                <span>Redis URL Configured: <strong>{overview.ha_cluster.redis_configured ? 'Yes' : 'No'}</strong></span>
+                <span>HA Active: <strong>{overview.ha_cluster.active ? 'Yes' : 'No'}</strong></span>
               </div>
             </div>
           )}
@@ -1108,7 +1370,7 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
         const exportLogs = (fmt: 'json' | 'csv') => {
           const content = fmt === 'json'
             ? JSON.stringify(filteredLogs, null, 2)
-            : ['seq,created_at,action,actor_email,target_type,target_id', ...filteredLogs.map((a: any) => `${a.seq},"${a.created_at}","${a.action}","${a.actor_email || 'system'}","${a.target_type}","${a.target_id || ''}"`)].join('\n');
+            : ['seq,created_at,action,actor_email,target_type,target_id', ...filteredLogs.map((a: any) => [csvCell(a.seq), csvCell(a.created_at), csvCell(a.action), csvCell(a.actor_email || 'system'), csvCell(a.target_type), csvCell(a.target_id || '')].join(','))].join('\n');
           const blob = new Blob([content], { type: fmt === 'json' ? 'application/json' : 'text/csv' });
           const url = URL.createObjectURL(blob);
           const link = document.createElement('a');
@@ -1202,28 +1464,136 @@ export const SystemAdmin: React.FC<Props> = ({ onBrandingChanged, onTenantsChang
         );
       })()}
 
-      <ModalDialog
-        open={stepUpOpen}
-        title="Admin Step-Up MFA Verification"
-        description="This administrative operation requires a fresh TOTP authenticator verification."
-        onClose={() => { setStepUpOpen(false); setStepUpCode(''); pendingRetryRef.current = null; }}
-      >
-        <form onSubmit={submitStepUp} className="space-y-3">
-          <input
-            autoFocus
-            className="tb-input font-mono tracking-widest text-center"
-            value={stepUpCode}
-            onChange={(e) => setStepUpCode(e.target.value)}
-            placeholder="6-digit TOTP code"
-            maxLength={10}
-            required
-          />
-          <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => { setStepUpOpen(false); pendingRetryRef.current = null; }} className="px-3 py-1.5 rounded-lg border border-slate-500/30 text-xs">Cancel</button>
-            <button type="submit" className="px-4 py-1.5 rounded-lg tb-btn-primary text-xs font-medium">Verify & Continue</button>
-          </div>
-        </form>
-      </ModalDialog>
+      {tab === 'ipc' && (
+        <div className="tb-glass rounded-2xl p-6 space-y-4">
+          <VisualOrCodeEditor
+            title="Local IPC v1 Connector (Read-Only, Opt-In)"
+            description="Expose live tunnel state, transport quality, RTT, metered status, and route reachability to local software such as SyncCrest. Disabled by default — when disabled, the pipe/socket is never created."
+            value={localIpc}
+            onChange={(next) => setOverview({ ...overview, ipc: next })}
+          >
+            <div className="space-y-4">
+              <label className="flex items-center gap-2.5 text-sm font-medium p-3 rounded-xl border border-slate-500/20">
+                <input
+                  type="checkbox"
+                  checked={localIpc.enabled}
+                  onChange={(e) => setOverview({ ...overview, ipc: { ...localIpc, enabled: e.target.checked } })}
+                />
+                <span>Enable Local IPC v1 Endpoint on Endpoints</span>
+                <span className={`ml-auto px-2 py-0.5 rounded-full text-[11px] font-semibold ${
+                  localIpc.enabled
+                    ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                    : 'bg-slate-500/15 text-slate-600 dark:text-slate-400'
+                }`}>
+                  {localIpc.enabled ? 'ENABLED' : 'DISABLED (ABSENT)'}
+                </span>
+              </label>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                <div>
+                  <label className="block mb-1 opacity-75">Windows Named Pipe</label>
+                  <input
+                    className="tb-input font-mono"
+                    value={localIpc.pipe_name}
+                    onChange={(e) => setOverview({ ...overview, ipc: { ...localIpc, pipe_name: e.target.value } })}
+                    placeholder="\\.\pipe\TurnBuckle\v1\ipc"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 opacity-75">Linux / macOS Unix Socket</label>
+                  <input
+                    className="tb-input font-mono"
+                    value={localIpc.socket_path}
+                    onChange={(e) => setOverview({ ...overview, ipc: { ...localIpc, socket_path: e.target.value } })}
+                    placeholder="/run/turnbuckle/v1/ipc.sock"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 opacity-75">Windows Allowed Groups (comma-separated)</label>
+                  <input
+                    className="tb-input"
+                    value={(localIpc.allowed_groups || []).join(', ')}
+                    onChange={(e) => setOverview({
+                      ...overview,
+                      ipc: {
+                        ...localIpc,
+                        allowed_groups: e.target.value.split(',').map((s) => s.trim()).filter(Boolean)
+                      }
+                    })}
+                    placeholder="Authenticated Users"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 opacity-75">Unix Socket Group (mode 0660)</label>
+                  <input
+                    className="tb-input font-mono"
+                    value={localIpc.unix_group}
+                    onChange={(e) => setOverview({ ...overview, ipc: { ...localIpc, unix_group: e.target.value } })}
+                    placeholder="turnbuckle"
+                  />
+                </div>
+                <div>
+                  <label className="block mb-1 opacity-75">Max Concurrent Clients</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={256}
+                    className="tb-input"
+                    value={localIpc.max_clients}
+                    onChange={(e) => setOverview({ ...overview, ipc: { ...localIpc, max_clients: Number(e.target.value) || 32 } })}
+                  />
+                </div>
+                <label className="flex items-center gap-2 pt-5">
+                  <input
+                    type="checkbox"
+                    checked={localIpc.allow_check_target}
+                    onChange={(e) => setOverview({ ...overview, ipc: { ...localIpc, allow_check_target: e.target.checked } })}
+                  />
+                  Allow <code>check_target</code> reachability probes
+                </label>
+              </div>
+
+              <div className="p-3 rounded-xl bg-sky-500/10 border border-sky-500/25 text-xs space-y-1">
+                <div className="font-semibold text-sky-700 dark:text-sky-300">Security Guarantees (Protocol v1)</div>
+                <ul className="list-disc list-inside opacity-80 space-y-0.5">
+                  <li>Strictly read-only: no command can connect, disconnect, alter routes, or export keys.</li>
+                  <li>Minimal disclosure: only exposes state, profile name, tenant ID, transport mode (<code>direct</code>/<code>relay</code>), RTT, metered hint, tunnel IP, and CIDR routes.</li>
+                  <li>Bounded UTF-8 NDJSON framing (256 KiB hard line limit) with OS-enforced ACLs/DACLs and <code>PIPE_REJECT_REMOTE_CLIENTS</code>.</li>
+                  <li>Changes push live to connected endpoints over <code>/ws/agent</code>; disabling emits <code>disconnected</code> and removes the endpoint.</li>
+                </ul>
+              </div>
+            </div>
+          </VisualOrCodeEditor>
+
+          <button
+            type="button"
+            onClick={() => runWithStepUp(async () => {
+              const updated = await apiFetch<LocalIpcConfig>('/admin/local-ipc', {
+                method: 'PUT',
+                body: JSON.stringify(localIpc)
+              });
+              setOverview({ ...overview, ipc: updated });
+              setMsg(`Local IPC v1 configuration saved (${updated.enabled ? 'enabled' : 'disabled'}) and pushed to online endpoints.`);
+            })}
+            className="px-5 py-2 rounded-lg tb-btn-primary text-xs font-semibold"
+          >
+            Save &amp; Push Local IPC Config
+          </button>
+        </div>
+      )}
+
+      {stepUpModal}
+      <ConfirmDialog
+        open={confirmState.open}
+        title={confirmState.title}
+        description={confirmState.description}
+        onCancel={() => setConfirmState((s) => ({ ...s, open: false }))}
+        onConfirm={() => {
+          const fn = confirmState.onConfirm;
+          setConfirmState((s) => ({ ...s, open: false }));
+          fn();
+        }}
+      />
     </div>
   );
 };

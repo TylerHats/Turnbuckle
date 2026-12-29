@@ -44,7 +44,7 @@ export const DeviceAuthPage: React.FC<Props> = ({ memberships }) => {
     try {
       await apiFetch('/auth/device/approve', {
         method: 'POST',
-        body: JSON.stringify({ user_code: code, tenant_id: tenantId || undefined })
+        body: JSON.stringify({ user_code: code.trim().toUpperCase(), tenant_id: tenantId || undefined })
       });
       setDone('Device approved! You can now return to the app or terminal.');
     } catch (err: any) {
@@ -71,7 +71,7 @@ export const DeviceAuthPage: React.FC<Props> = ({ memberships }) => {
         <form onSubmit={approve} className="space-y-4">
           <div>
             <label className="block text-xs font-medium mb-1">Device Verification Code</label>
-            <input className="tb-input font-mono uppercase" required value={code} onChange={(e) => setCode(e.target.value)} placeholder="XXXX-XXXX" />
+            <input className="tb-input font-mono uppercase" required value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} placeholder="XXXX-XXXX" />
             {devicePreview && (
               <p className="text-xs mt-2 opacity-80">This code belongs to {devicePreview}. Approve it only if that matches the device in front of you.</p>
             )}

@@ -336,10 +336,14 @@ pub async fn create_adoption_token(
         t.to_string()
     } else if let Some(first) = auth.accessible_tenant_ids().into_iter().next() {
         first
-    } else if let Some(t) = state.db.list_tenants().await.ok().and_then(|v| v.into_iter().next()) {
-        t.id
+    } else if auth.user.is_global_admin {
+        if let Some(t) = state.db.list_tenants().await.ok().and_then(|v| v.into_iter().next()) {
+            t.id
+        } else {
+            return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "no_tenant"}))).into_response();
+        }
     } else {
-        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "no_tenant"}))).into_response();
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "no_tenant_membership"}))).into_response();
     };
     let tok = turnbuckle_crypto::random_token_urlsafe(24);
     let expires_at = Utc::now() + Duration::minutes(10);
@@ -348,6 +352,8 @@ pub async fn create_adoption_token(
         crate::state::PendingAdoptionToken {
             user_id: auth.user.id,
             tenant_id: tid.clone(),
+            mfa_verified: auth.mfa_verified,
+            auth_source: auth.user.auth_source.clone(),
             expires_at,
         },
     );

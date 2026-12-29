@@ -46,10 +46,21 @@ pub fn extract_client_info(
         .map(|s| s.to_string());
 
     let ip = if is_trusted {
+        // Walk X-Forwarded-For right-to-left, skipping trusted proxy hops, to prevent spoofing
+        // of the client IP (e.g., forging 127.0.0.1 to bypass /metrics auth or rate limits).
         forwarded_for_raw
             .as_deref()
-            .and_then(|s| s.split(',').next())
-            .and_then(|first| first.trim().parse::<IpAddr>().ok())
+            .and_then(|s| {
+                let hops: Vec<IpAddr> = s
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<IpAddr>().ok())
+                    .collect();
+                hops.iter()
+                    .rev()
+                    .find(|hop| !trusted_nets.iter().any(|net| net.contains(*hop)))
+                    .copied()
+                    .or_else(|| hops.last().copied())
+            })
             .or_else(|| {
                 headers
                     .get("x-real-ip")

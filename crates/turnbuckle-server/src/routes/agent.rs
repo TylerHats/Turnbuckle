@@ -54,11 +54,43 @@ fn clean_routes(routes: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-pub async fn get_network_config(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn effective_local_ipc_for_device(
+    state: &AppState,
+    dev: &DeviceRecord,
+) -> turnbuckle_proto::LocalIpcConfig {
+    let mut cfg = state.local_ipc.read().await.clone();
+    if !cfg.enabled {
+        return cfg;
+    }
+    if let Ok(Some(tenant)) = state.db.get_tenant(&dev.tenant_id).await {
+        if !tenant.modules.local_ipc_allowed {
+            cfg.enabled = false;
+        }
+    }
+    cfg
+}
+
+pub async fn get_network_config(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
     let net = state.relay.get_config().await;
+    // Never leak admin pipe/group configuration details to unauthenticated or invalidly-authenticated callers
+    let mut ipc = turnbuckle_proto::LocalIpcConfig::default();
+    if let (Some(did), Some(dsec)) = (
+        headers.get("x-device-id").and_then(|v| v.to_str().ok()),
+        headers.get("x-device-secret").and_then(|v| v.to_str().ok()),
+    ) {
+        if let Ok(Some(dev)) = state.db.get_device(did).await {
+            if turnbuckle_crypto::constant_time_eq_hex(
+                &dev.device_secret_hash,
+                &sha256_hex(dsec.as_bytes()),
+            ) {
+                ipc = effective_local_ipc_for_device(&state, &dev).await;
+            }
+        }
+    }
     Json(serde_json::json!({
         "server_version": state.version,
-        "network": net
+        "network": net,
+        "ipc": ipc
     }))
 }
 
@@ -358,6 +390,12 @@ pub async fn enroll_device(
         let Ok(Some(tenant)) = state.db.get_tenant(&adopt.tenant_id).await else {
             return (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": "tenant_not_found" }))).into_response();
         };
+        if tenant.session_policy.require_mfa && !adopt.mfa_verified {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "mfa_required_for_tenant" }))).into_response();
+        }
+        if tenant.session_policy.require_oidc && adopt.auth_source != "oidc" {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({ "error": "oidc_required_for_tenant" }))).into_response();
+        }
         let overlay_ip = match state.db.allocate_device_ip(&tenant.id, &tenant.overlay_cidr).await {
             Ok(ip) => ip,
             Err(e) => return (StatusCode::CONFLICT, Json(serde_json::json!({ "error": e.to_string() }))).into_response(),
@@ -417,8 +455,8 @@ pub async fn enroll_device(
                 device_id: dev.id.clone(),
                 user_id: adopt.user_id.clone(),
                 tenant_id: tenant.id.clone(),
-                auth_method: "adoption_token".to_string(),
-                mfa_verified: false,
+                auth_method: adopt.auth_source.clone(),
+                mfa_verified: adopt.mfa_verified,
                 started_at: now,
                 last_activity_at: now,
                 idle_expires_at: idle_exp,
@@ -537,22 +575,17 @@ pub struct AgentWsAuthQuery {
     pub device_secret: Option<String>,
 }
 
-async fn authenticate_device_headers_or_query(
+async fn authenticate_device_headers_only(
     state: &AppState,
     headers: &HeaderMap,
-    q: &AgentWsAuthQuery,
 ) -> Option<DeviceRecord> {
     let dev_id = headers
         .get("x-device-id")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
-        .or_else(|| q.device_id.clone())?;
+        .and_then(|v| v.to_str().ok())?;
     let dev_sec = headers
         .get("x-device-secret")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string())
-        .or_else(|| q.device_secret.clone())?;
-    let dev = state.db.get_device(&dev_id).await.ok().flatten()?;
+        .and_then(|v| v.to_str().ok())?;
+    let dev = state.db.get_device(dev_id).await.ok().flatten()?;
     let expected_hash = sha256_hex(dev_sec.as_bytes());
     if turnbuckle_crypto::constant_time_eq_hex(&dev.device_secret_hash, &expected_hash) {
         Some(dev)
@@ -564,31 +597,76 @@ async fn authenticate_device_headers_or_query(
 pub async fn ws_agent_control(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<AgentWsAuthQuery>,
+    Query(_q): Query<AgentWsAuthQuery>,
     ws: WebSocketUpgrade,
 ) -> impl IntoResponse {
-    let Some(dev) = authenticate_device_headers_or_query(&state, &headers, &q).await else {
+    let Some(dev) = authenticate_device_headers_only(&state, &headers).await else {
         return (StatusCode::UNAUTHORIZED, "Invalid device credentials").into_response();
     };
     ws.on_upgrade(move |socket| handle_agent_ws(state, dev.id, socket))
 }
 
+/// Device-authenticated raw OTA binary download matching the exact `agent_binary_slots.sha256`.
+pub async fn download_agent_ota(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path((os, arch)): axum::extract::Path<(String, String)>,
+) -> impl IntoResponse {
+    if authenticate_device_headers_only(&state, &headers).await.is_none() {
+        return (StatusCode::UNAUTHORIZED, "Invalid device credentials").into_response();
+    }
+    let Ok((clean_os, clean_arch)) = crate::state::validate_os_arch(&os, &arch) else {
+        return (StatusCode::BAD_REQUEST, "Unsupported OS or architecture").into_response();
+    };
+    let Ok(slots) = state.db.list_agent_slots().await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "Failed to list OTA slots").into_response();
+    };
+    let mut matching: Vec<_> = slots
+        .into_iter()
+        .filter(|s| s.os.eq_ignore_ascii_case(clean_os) && s.arch.eq_ignore_ascii_case(clean_arch))
+        .collect();
+    matching.sort_by_key(|s| (s.channel != "stable", std::cmp::Reverse(s.updated_at)));
+    let Some(slot) = matching.into_iter().next() else {
+        return (StatusCode::NOT_FOUND, "OTA binary slot not found").into_response();
+    };
+    let path = std::path::PathBuf::from(&slot.file_path);
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                (axum::http::header::HeaderName::from_static("x-turnbuckle-sha256"), slot.sha256),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "OTA binary file missing").into_response(),
+    }
+}
+
 async fn handle_agent_ws(state: AppState, device_id: String, socket: WebSocket) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::channel::<ControlWsMessage>(64);
+    let conn_id = uuid::Uuid::new_v4();
 
-    state.hub.agent_senders.write().await.insert(device_id.clone(), tx.clone());
-    state.hub.online_device_ids.write().await.insert(device_id.clone());
+    state.hub.register_agent(device_id.clone(), conn_id, tx.clone()).await;
 
-    // Push initial personalized branding, network port config, and peer map
-    let brand = if let Ok(Some(dev)) = state.db.get_device(&device_id).await {
-        build_personalized_branding_for_device(&state, &dev).await
+    // Push initial personalized branding, network port config, Local IPC policy, and peer map
+    let dev_opt = state.db.get_device(&device_id).await.ok().flatten();
+    let brand = if let Some(ref dev) = dev_opt {
+        build_personalized_branding_for_device(&state, dev).await
     } else {
         state.branding.read().await.clone()
     };
     let _ = tx.try_send(ControlWsMessage::BrandingUpdate { branding: brand });
     let net_cfg = state.relay.get_config().await;
     let _ = tx.try_send(ControlWsMessage::NetworkConfigUpdate { network: net_cfg });
+    let ipc_cfg = if let Some(ref dev) = dev_opt {
+        effective_local_ipc_for_device(&state, dev).await
+    } else {
+        turnbuckle_proto::LocalIpcConfig::default()
+    };
+    let _ = tx.try_send(ControlWsMessage::LocalIpcConfigUpdate { ipc: ipc_cfg });
     if let Ok(pm) = peermap::compile_peer_map_for_device(&state, &device_id).await {
         let _ = tx.try_send(ControlWsMessage::PeerMapUpdate { payload: pm });
     }
@@ -702,11 +780,11 @@ async fn handle_agent_ws(state: AppState, device_id: String, socket: WebSocket) 
         }
     }
 
-    state.hub.agent_senders.write().await.remove(&device_id);
-    state.hub.online_device_ids.write().await.remove(&device_id);
-    if let Ok(Some(dev)) = state.db.get_device(&device_id).await {
-        if dev.is_escape_endpoint {
-            peermap::push_tenant_peer_maps(&state, &dev.tenant_id).await;
+    if state.hub.unregister_agent(&device_id, conn_id).await {
+        if let Ok(Some(dev)) = state.db.get_device(&device_id).await {
+            if dev.is_escape_endpoint {
+                peermap::push_tenant_peer_maps(&state, &dev.tenant_id).await;
+            }
         }
     }
     writer.abort();
@@ -775,6 +853,9 @@ pub async fn switch_device_tenant(
     ) {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
     }
+    if dev.state != DeviceState::Active {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "device_not_active"}))).into_response();
+    }
     let Some(uid) = dev.owner_user_id.clone() else {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "floating_device_must_login"}))).into_response();
     };
@@ -785,23 +866,79 @@ pub async fn switch_device_tenant(
     let Ok(Some(tenant)) = state.db.get_tenant(&req.target_tenant_id).await else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "tenant_not_found"}))).into_response();
     };
-    let new_ip = state
+    let Ok(new_ip) = state
         .db
         .allocate_device_ip(&tenant.id, &tenant.overlay_cidr)
         .await
-        .unwrap_or(dev.overlay_ip.clone());
+    else {
+        return (StatusCode::CONFLICT, Json(serde_json::json!({"error": "no_free_overlay_ip"}))).into_response();
+    };
 
     let old_tenant = dev.tenant_id.clone();
+    if old_tenant == tenant.id {
+        return Json(serde_json::json!({ "ok": true })).into_response();
+    }
+    // Enforce target tenant MFA/OIDC policy using existing active session metadata
+    let old_sess = state
+        .db
+        .get_active_vpn_session_for_tenant(&dev.id, &old_tenant)
+        .await
+        .ok()
+        .flatten();
+    if tenant.session_policy.require_mfa
+        && !old_sess.as_ref().map(|s| s.mfa_verified).unwrap_or(false)
+    {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "target_tenant_requires_mfa_reauth"}))).into_response();
+    }
+    if tenant.session_policy.require_oidc
+        && !old_sess
+            .as_ref()
+            .map(|s| s.auth_method.to_lowercase().contains("oidc"))
+            .unwrap_or(false)
+    {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "target_tenant_requires_oidc_reauth"}))).into_response();
+    }
+
+    if let Err(e) = state.db.move_device_tenant(&dev.id, &tenant.id, &new_ip).await {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response();
+    }
     dev.tenant_id = tenant.id.clone();
     dev.overlay_ip = new_ip;
     dev.selected_exit_node_id = None;
-    let _ = state.db.update_device(&dev).await;
+
+    // Migrate active VPN session to target tenant with target tenant's expiry policy
+    if let Some(prev) = old_sess {
+        let now = chrono::Utc::now();
+        let idle_exp = match tenant.session_policy.mode {
+            SessionAuthMode::RollingWindow => Some(now + Duration::seconds(tenant.session_policy.idle_timeout_secs as i64)),
+            _ => None,
+        };
+        let hard_exp = match tenant.session_policy.mode {
+            SessionAuthMode::AlwaysOn => None,
+            _ => tenant.session_policy.max_lifetime_secs.map(|s| now + Duration::seconds(s as i64)),
+        };
+        let mut migrated = prev.clone();
+        migrated.id = uuid::Uuid::new_v4().to_string();
+        migrated.tenant_id = tenant.id.clone();
+        migrated.started_at = now;
+        migrated.last_activity_at = now;
+        migrated.idle_expires_at = idle_exp;
+        migrated.hard_expires_at = hard_exp;
+        migrated.warned_at = None;
+        let _ = state.db.upsert_vpn_session(&migrated).await;
+    }
 
     peermap::push_tenant_peer_maps(&state, &old_tenant).await;
+    peermap::push_tenant_peer_maps(&state, &tenant.id).await;
     let personalized = build_personalized_branding_for_device(&state, &dev).await;
     state
         .hub
         .send_to_device(&dev.id, ControlWsMessage::BrandingUpdate { branding: personalized })
+        .await;
+    let ipc_cfg = effective_local_ipc_for_device(&state, &dev).await;
+    state
+        .hub
+        .send_to_device(&dev.id, ControlWsMessage::LocalIpcConfigUpdate { ipc: ipc_cfg })
         .await;
     if let Ok(pm) = peermap::compile_peer_map_for_device(&state, &dev.id).await {
         state
@@ -826,11 +963,7 @@ pub async fn rotate_device_key(
 ) -> impl IntoResponse {
     let trusted = state.trusted_proxy_nets().await;
     let cinfo = extract_client_info(connect.map(|c| c.0), &headers, &trusted);
-    let q = AgentWsAuthQuery {
-        device_id: None,
-        device_secret: None,
-    };
-    let Some(dev) = authenticate_device_headers_or_query(&state, &headers, &q).await else {
+    let Some(dev) = authenticate_device_headers_only(&state, &headers).await else {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "unauthorized"}))).into_response();
     };
     let new_pk = req.wg_public_key.trim();
@@ -847,6 +980,16 @@ pub async fn rotate_device_key(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response();
+    }
+    // Evict old WireGuard public key from relay adjacency & WSS hub immediately
+    if let Ok(old_pk_bytes) = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        &dev.wg_public_key,
+    ) {
+        if let Ok(arr) = <[u8; 32]>::try_from(old_pk_bytes.as_slice()) {
+            state.hub.remove_adjacency(&arr).await;
+            state.relay.wss_hub.disconnect_peer(&arr).await;
+        }
     }
     if let Ok(audit) = state
         .db

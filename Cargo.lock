@@ -4264,7 +4264,7 @@ dependencies = [
 
 [[package]]
 name = "turnbuckle-agent"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -4274,6 +4274,7 @@ dependencies = [
  "futures-util",
  "hex",
  "ipnet",
+ "libc",
  "rand 0.8.8",
  "reqwest",
  "serde",
@@ -4288,11 +4289,12 @@ dependencies = [
  "turnbuckle-relay",
  "url",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "turnbuckle-crypto"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4316,7 +4318,7 @@ dependencies = [
 
 [[package]]
 name = "turnbuckle-db"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4334,7 +4336,7 @@ dependencies = [
 
 [[package]]
 name = "turnbuckle-proto"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "ipnet",
@@ -4345,7 +4347,7 @@ dependencies = [
 
 [[package]]
 name = "turnbuckle-relay"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4372,7 +4374,7 @@ dependencies = [
 
 [[package]]
 name = "turnbuckle-server"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -4420,7 +4422,7 @@ dependencies = [
 
 [[package]]
 name = "turnbuckle-tray"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",

@@ -195,7 +195,10 @@ pub async fn compile_peer_map_for_device(state: &AppState, device_id: &str) -> R
         .ok_or_else(|| anyhow::anyhow!("Tenant not found"))?;
 
     let now = Utc::now();
-    let active_sess = state.db.get_active_vpn_session(&device.id).await?;
+    let active_sess = state
+        .db
+        .get_active_vpn_session_for_tenant(&device.id, &tenant.id)
+        .await?;
     let mut effective_state = device.state;
     let mut status_reason: Option<String> = None;
     let mut session_expires_at = None;
@@ -257,17 +260,20 @@ pub async fn compile_peer_map_for_device(state: &AppState, device_id: &str) -> R
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(&pk);
                 state.hub.remove_adjacency(&arr).await;
+                state.relay.wss_hub.disconnect_peer(&arr).await;
             }
         }
         return Ok(PeerMapPayload {
             device_id: Uuid::parse_str(&device.id).unwrap_or_default(),
             tenant_id: Uuid::parse_str(&tenant.id).unwrap_or_default(),
             tenant_name: tenant.name,
+            tenant_slug: tenant.slug,
             device_state: effective_state,
             overlay_ip: device.overlay_ip,
             overlay_cidr: tenant.overlay_cidr,
             interface_mtu: 1280,
             peers: vec![],
+            advertised_routes: device.advertised_routes,
             dns_policy: tenant.dns_policy,
             fqdn_targets: vec![],
             selected_exit_node_id: None,
@@ -536,7 +542,11 @@ pub async fn compile_peer_map_for_device(state: &AppState, device_id: &str) -> R
             if let Some(esc) = res
                 .escape_device_ids
                 .iter()
-                .filter_map(|eid| all_devices.iter().find(|d| &d.id == eid && d.state == DeviceState::Active))
+                .filter_map(|eid| {
+                    all_devices
+                        .iter()
+                        .find(|d| &d.id == eid && d.tenant_id == tenant.id && d.state == DeviceState::Active)
+                })
                 .min_by_key(|d| (!online_ids.contains(&d.id) as i64, d.escape_priority))
             {
                 fqdn_targets.push(FqdnTargetRoute {
@@ -576,11 +586,13 @@ pub async fn compile_peer_map_for_device(state: &AppState, device_id: &str) -> R
         device_id: Uuid::parse_str(&device.id).unwrap_or_default(),
         tenant_id: Uuid::parse_str(&tenant.id).unwrap_or_default(),
         tenant_name: tenant.name,
+        tenant_slug: tenant.slug,
         device_state: effective_state,
         overlay_ip: device.overlay_ip,
         overlay_cidr: tenant.overlay_cidr,
         interface_mtu: 1280,
         peers: compiled_peers,
+        advertised_routes: device.advertised_routes,
         dns_policy,
         fqdn_targets,
         selected_exit_node_id: device

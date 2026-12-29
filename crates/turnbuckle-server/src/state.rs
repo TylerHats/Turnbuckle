@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex, RwLock};
 use turnbuckle_crypto::SecretVault;
 use turnbuckle_db::Database;
-use turnbuckle_proto::{BrandingConfig, ControlWsMessage};
+use turnbuckle_proto::{BrandingConfig, ControlWsMessage, LocalIpcConfig};
 use turnbuckle_relay::{RelayAuthOracle, RelayManager};
 use webauthn_rs::prelude::{PasskeyAuthentication, PasskeyRegistration, Webauthn, WebauthnBuilder};
 
@@ -87,7 +87,7 @@ impl Default for SigningSettings {
             api_key: String::new(),
             custom_header: "X-API-Key".to_string(),
             timeout_ms: 45_000,
-            allow_self_signed: true,
+            allow_self_signed: false,
             strict_verify: true,
             auto_sign_downloads: true,
             auto_resign_on_update: true,
@@ -271,12 +271,86 @@ pub struct HaClusterOutbound {
     pub msg: ControlWsMessage,
 }
 
+/// Validates `os` and `arch` path parameters against strict allowlists to prevent path traversal
+/// and shell injection in generated installer scripts.
+pub fn validate_os_arch(os: &str, arch: &str) -> Result<(&'static str, &'static str), &'static str> {
+    let clean_os = match os.trim().to_ascii_lowercase().as_str() {
+        "windows" => "windows",
+        "linux" => "linux",
+        "macos" => "macos",
+        _ => return Err("Unsupported OS"),
+    };
+    let clean_arch = match arch.trim().to_ascii_lowercase().as_str() {
+        "amd64" | "x86_64" => "amd64",
+        "arm64" | "aarch64" => "arm64",
+        "universal" => "universal",
+        _ => return Err("Unsupported architecture"),
+    };
+    Ok((clean_os, clean_arch))
+}
+
+/// Returns true if `ip` is a loopback, link-local, cloud-metadata, multicast, unspecified, or private IP.
+pub fn is_restricted_outbound_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_documentation()
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_restricted_outbound_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Validates an outbound HTTP(S) URL against SSRF (loopback, link-local, metadata, private IPs).
+pub fn validate_outbound_url(
+    raw: &str,
+    allow_loopback: bool,
+    allow_http: bool,
+) -> Result<url::Url, String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("Invalid URL: {e}"))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if allow_http => {}
+        other => return Err(format!("Disallowed URL scheme: {other}")),
+    }
+    let host = parsed.host_str().ok_or_else(|| "URL missing host".to_string())?;
+    if host.eq_ignore_ascii_case("metadata.google.internal") {
+        return Err("Blocked internal metadata host".to_string());
+    }
+    let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if allow_loopback && ip.is_loopback() {
+            return Ok(parsed);
+        }
+        if is_restricted_outbound_ip(ip) {
+            return Err("Blocked restricted outbound IP address".to_string());
+        }
+    } else if unbracketed.eq_ignore_ascii_case("localhost") && !allow_loopback {
+        return Err("Blocked localhost outbound target".to_string());
+    }
+    Ok(parsed)
+}
+
 /// Live WSS connected device session & relay adjacency table.
 #[derive(Default)]
 pub struct ControlHub {
-    pub agent_senders: RwLock<HashMap<String, mpsc::Sender<ControlWsMessage>>>,
-    /// Map of src_wg_pubkey_bytes -> set of authorized dst_wg_pubkey_bytes.
-    pub relay_adjacency: RwLock<HashMap<[u8; 32], HashSet<[u8; 32]>>>,
+    pub agent_senders: RwLock<HashMap<String, (uuid::Uuid, mpsc::Sender<ControlWsMessage>)>>,
+    /// Map of src_wg_pubkey_bytes -> set of authorized dst_wg_pubkey_bytes (sync RwLock for lock-free reads in oracle).
+    pub relay_adjacency: std::sync::RwLock<HashMap<[u8; 32], HashSet<[u8; 32]>>>,
     pub online_device_ids: RwLock<HashSet<String>>,
     pub ha_bus: RwLock<Option<mpsc::UnboundedSender<HaClusterOutbound>>>,
 }
@@ -287,7 +361,12 @@ impl ControlHub {
     }
 
     pub async fn local_send_to_device(&self, device_id: &str, msg: ControlWsMessage) {
-        let sender = self.agent_senders.read().await.get(device_id).cloned();
+        let sender = self
+            .agent_senders
+            .read()
+            .await
+            .get(device_id)
+            .map(|(_, tx)| tx.clone());
         if let Some(tx) = sender {
             let _ = tx.try_send(msg);
         }
@@ -296,17 +375,46 @@ impl ControlHub {
     pub async fn local_send_to_devices(&self, device_ids: &[String], msg: ControlWsMessage) {
         let guard = self.agent_senders.read().await;
         for id in device_ids {
-            if let Some(tx) = guard.get(id) {
+            if let Some((_, tx)) = guard.get(id) {
                 let _ = tx.try_send(msg.clone());
             }
         }
     }
 
     pub async fn local_broadcast(&self, msg: ControlWsMessage) {
-        let senders: Vec<_> = self.agent_senders.read().await.values().cloned().collect();
+        let senders: Vec<_> = self
+            .agent_senders
+            .read()
+            .await
+            .values()
+            .map(|(_, tx)| tx.clone())
+            .collect();
         for tx in senders {
             let _ = tx.try_send(msg.clone());
         }
+    }
+
+    pub async fn register_agent(&self, device_id: String, conn_id: uuid::Uuid, tx: mpsc::Sender<ControlWsMessage>) {
+        self.agent_senders
+            .write()
+            .await
+            .insert(device_id.clone(), (conn_id, tx));
+        self.online_device_ids.write().await.insert(device_id);
+    }
+
+    pub async fn unregister_agent(&self, device_id: &str, conn_id: uuid::Uuid) -> bool {
+        let mut senders = self.agent_senders.write().await;
+        if senders.get(device_id).map(|(id, _)| *id) == Some(conn_id) {
+            senders.remove(device_id);
+            self.online_device_ids.write().await.remove(device_id);
+            return true;
+        }
+        false
+    }
+
+    pub async fn force_disconnect_agent(&self, device_id: &str) {
+        self.agent_senders.write().await.remove(device_id);
+        self.online_device_ids.write().await.remove(device_id);
     }
 
     pub async fn send_to_device(&self, device_id: &str, msg: ControlWsMessage) {
@@ -346,11 +454,15 @@ impl ControlHub {
     }
 
     pub async fn set_adjacency(&self, src: [u8; 32], dsts: HashSet<[u8; 32]>) {
-        self.relay_adjacency.write().await.insert(src, dsts);
+        if let Ok(mut guard) = self.relay_adjacency.write() {
+            guard.insert(src, dsts);
+        }
     }
 
     pub async fn remove_adjacency(&self, src: &[u8; 32]) {
-        self.relay_adjacency.write().await.remove(src);
+        if let Ok(mut guard) = self.relay_adjacency.write() {
+            guard.remove(src);
+        }
     }
 
     pub async fn is_online(&self, device_id: &str) -> bool {
@@ -370,10 +482,14 @@ impl ServerRelayOracle {
 
 impl RelayAuthOracle for ServerRelayOracle {
     fn can_relay(&self, src: &[u8; 32], dst: &[u8; 32]) -> bool {
-        if let Ok(guard) = self.hub.relay_adjacency.try_read() {
-            return guard.get(src).map(|s| s.contains(dst)).unwrap_or(false);
+        match self.hub.relay_adjacency.read() {
+            Ok(guard) => guard.get(src).map(|s| s.contains(dst)).unwrap_or(false),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .get(src)
+                .map(|s| s.contains(dst))
+                .unwrap_or(false),
         }
-        false
     }
 }
 
@@ -453,6 +569,8 @@ pub struct PendingTotpEnrollment {
 pub struct PendingAdoptionToken {
     pub user_id: String,
     pub tenant_id: String,
+    pub mfa_verified: bool,
+    pub auth_source: String,
     pub expires_at: DateTime<Utc>,
 }
 
@@ -474,8 +592,12 @@ pub struct AppState {
     pub oobe_lock: Arc<Mutex<()>>,
     pub oobe_bootstrap_token: Arc<RwLock<Option<String>>>,
     pub proxy_settings: Arc<RwLock<ProxySettings>>,
+    pub parsed_trusted_proxies: Arc<RwLock<Vec<IpNet>>>,
     pub branding: Arc<RwLock<BrandingConfig>>,
+    pub local_ipc: Arc<RwLock<LocalIpcConfig>>,
     pub download_semaphore: Arc<tokio::sync::Semaphore>,
+    pub spent_altcha: Arc<RwLock<HashMap<String, DateTime<Utc>>>>,
+    pub totp_last_step: Arc<RwLock<HashMap<String, u64>>>,
     pub pending_oidc: Arc<RwLock<HashMap<String, PendingOidcAuth>>>,
     pub pending_totp: Arc<RwLock<HashMap<String, PendingTotpEnrollment>>>,
     pub pending_webauthn_reg: Arc<RwLock<HashMap<String, PendingWebauthnReg>>>,
@@ -496,10 +618,18 @@ impl AppState {
         *self.oobe_completed.write().await = oobe;
 
         if let Some(p) = self.db.get_setting::<ProxySettings>("proxy_settings").await? {
+            let parsed = parse_proxy_nets(&p.trusted_proxies);
             *self.proxy_settings.write().await = p;
+            *self.parsed_trusted_proxies.write().await = parsed;
+        } else {
+            let def = ProxySettings::default();
+            *self.parsed_trusted_proxies.write().await = parse_proxy_nets(&def.trusted_proxies);
         }
         if let Some(b) = self.db.get_setting::<BrandingConfig>("branding_config").await? {
             *self.branding.write().await = b;
+        }
+        if let Some(ipc) = self.db.get_setting::<LocalIpcConfig>("ipc_settings").await? {
+            *self.local_ipc.write().await = ipc;
         }
         Ok(())
     }
@@ -519,16 +649,17 @@ impl AppState {
     }
 
     pub async fn trusted_proxy_nets(&self) -> Vec<IpNet> {
-        let proxy = self.proxy_settings.read().await;
-        proxy
-            .trusted_proxies
-            .iter()
-            .filter_map(|s| {
-                s.trim()
-                    .parse::<IpNet>()
-                    .ok()
-                    .or_else(|| s.trim().parse::<IpAddr>().ok().map(IpNet::from))
-            })
-            .collect()
+        self.parsed_trusted_proxies.read().await.clone()
     }
+}
+
+pub fn parse_proxy_nets(raw: &[String]) -> Vec<IpNet> {
+    raw.iter()
+        .filter_map(|s| {
+            s.trim()
+                .parse::<IpNet>()
+                .ok()
+                .or_else(|| s.trim().parse::<IpAddr>().ok().map(IpNet::from))
+        })
+        .collect()
 }

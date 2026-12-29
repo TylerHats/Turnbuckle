@@ -54,6 +54,13 @@ pub fn constant_time_eq_hex(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
+/// Constant-time string comparison without leaking secret length by comparing SHA-256 digests.
+pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    let ha = Sha256::digest(a.as_bytes());
+    let hb = Sha256::digest(b.as_bytes());
+    ha.as_slice().ct_eq(hb.as_slice()).into()
+}
+
 pub fn hash_password(password: &str) -> Result<String> {
     if password.len() < 8 {
         bail!("Password must be at least 8 characters long.");
@@ -132,11 +139,30 @@ impl SecretVault {
             created_at: Utc::now(),
         };
         let serialized = serde_json::to_string_pretty(&file)?;
-        fs::write(&vault_path, serialized).context("writing .vault-key.json")?;
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&vault_path, fs::Permissions::from_mode(0o600));
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&vault_path) {
+                Ok(mut f) => {
+                    f.write_all(serialized.as_bytes())
+                        .context("writing .vault-key.json")?;
+                    f.sync_all().context("syncing .vault-key.json")?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let content =
+                        fs::read_to_string(&vault_path).context("reading .vault-key.json")?;
+                    let parsed: VaultKeyFile =
+                        serde_json::from_str(&content).context("parsing .vault-key.json")?;
+                    return Self::parse_key_material(&parsed.key_b64);
+                }
+                Err(e) => return Err(e).context("creating .vault-key.json"),
+            }
         }
         Ok(Self::from_bytes(key))
     }
@@ -183,10 +209,10 @@ impl SecretVault {
             .map_err(|e| anyhow!("AES-256-GCM init error: {e}"))?;
         let mut nonce_bytes = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = Nonce::from(nonce_bytes);
         let ciphertext = cipher
             .encrypt(
-                nonce,
+                &nonce,
                 Payload {
                     msg: plaintext.as_bytes(),
                     aad: purpose.as_bytes(),
@@ -215,7 +241,7 @@ impl SecretVault {
             .map_err(|e| anyhow!("AES-256-GCM init error: {e}"))?;
         let plaintext = cipher
             .decrypt(
-                Nonce::from_slice(&nonce_bytes),
+                &Nonce::from(<[u8; 12]>::try_from(nonce_bytes.as_slice()).unwrap()),
                 Payload {
                     msg: &ciphertext,
                     aad: purpose.as_bytes(),
@@ -310,10 +336,15 @@ pub fn create_totp_setup(vault: &SecretVault, issuer: &str, account_email: &str)
     let mut plain_codes = Vec::with_capacity(10);
     let mut hashed_codes = Vec::with_capacity(10);
     for _ in 0..10 {
+        let mut entropy = [0u8; 10]; // 80-bit entropy
+        rand::thread_rng().fill_bytes(&mut entropy);
         let code = format!(
-            "{}-{}",
-            hex::encode(&rand::random::<[u8; 2]>()),
-            hex::encode(&rand::random::<[u8; 2]>())
+            "{}-{}-{}-{}-{}",
+            hex::encode(&entropy[0..2]),
+            hex::encode(&entropy[2..4]),
+            hex::encode(&entropy[4..6]),
+            hex::encode(&entropy[6..8]),
+            hex::encode(&entropy[8..10]),
         )
         .to_uppercase();
         hashed_codes.push(vault.hmac_sha256_hex("totp-recovery", code.as_bytes()));
@@ -328,14 +359,25 @@ pub fn create_totp_setup(vault: &SecretVault, issuer: &str, account_email: &str)
     })
 }
 
+/// Verifies a 6-digit RFC 6238 TOTP code across `[step - 1, step, step + 1]` and returns
+/// the matched 30-second time step for replay prevention.
+pub fn verify_totp_code_with_step(secret_base32: &str, code: &str) -> Option<u64> {
+    let secret = Secret::Encoded(secret_base32.to_string()).to_bytes().ok()?;
+    let totp = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret, None, String::new()).ok()?;
+    let trimmed = code.trim();
+    let now_secs = Utc::now().timestamp().max(0) as u64;
+    let cur_step = now_secs / 30;
+    for candidate_step in [cur_step.saturating_sub(1), cur_step, cur_step.saturating_add(1)] {
+        let expected = totp.generate(candidate_step * 30);
+        if constant_time_eq_str(&expected, trimmed) {
+            return Some(candidate_step);
+        }
+    }
+    None
+}
+
 pub fn verify_totp_code(secret_base32: &str, code: &str) -> bool {
-    let Ok(secret) = Secret::Encoded(secret_base32.to_string()).to_bytes() else {
-        return false;
-    };
-    let Ok(totp) = TOTP::new(Algorithm::SHA1, 6, 1, 30, secret, None, String::new()) else {
-        return false;
-    };
-    totp.check_current(code.trim()).unwrap_or(false)
+    verify_totp_code_with_step(secret_base32, code).is_some()
 }
 
 pub fn current_totp_code(secret_base32: &str) -> Option<String> {
@@ -564,5 +606,20 @@ mod tests {
         let v2 = SecretVault::parse_key_material("correct-horse-battery-staple").unwrap();
         let ct = v1.encrypt("kdf-test", "hello").unwrap();
         assert_eq!(v2.decrypt("kdf-test", &ct).unwrap(), "hello");
+    }
+
+    #[test]
+    fn test_constant_time_eq_str_and_recovery_entropy() {
+        assert!(constant_time_eq_str("secret-pin-123", "secret-pin-123"));
+        assert!(!constant_time_eq_str("secret-pin-123", "secret-pin-124"));
+        assert!(!constant_time_eq_str("short", "much-longer-secret"));
+
+        let vault = SecretVault::from_bytes([11u8; 32]);
+        let setup = create_totp_setup(&vault, "Turnbuckle", "user@example.com").unwrap();
+        assert_eq!(setup.recovery_codes_plain.len(), 10);
+        for code in &setup.recovery_codes_plain {
+            assert_eq!(code.len(), 24); // 5 groups of 4 hex chars + 4 hyphens = 80 bits
+            assert_eq!(code, &code.to_uppercase());
+        }
     }
 }

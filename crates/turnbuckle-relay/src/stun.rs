@@ -116,6 +116,9 @@ impl StunPacket {
     pub fn encode(&self) -> Vec<u8> {
         let mut body = BytesMut::new();
         for (k, v) in &self.attrs {
+            if v.len() > u16::MAX as usize {
+                continue;
+            }
             body.put_u16(*k);
             body.put_u16(v.len() as u16);
             body.put_slice(v);
@@ -123,6 +126,9 @@ impl StunPacket {
             for _ in 0..pad {
                 body.put_u8(0);
             }
+        }
+        if body.len() > u16::MAX as usize {
+            return Vec::new();
         }
         let mut out = BytesMut::with_capacity(20 + body.len());
         out.put_u16(self.msg_type);
@@ -137,6 +143,9 @@ impl StunPacket {
         // Compute STUN MESSAGE-INTEGRITY over message with length adjusted to include MI (24 bytes)
         let mut body = BytesMut::new();
         for (k, v) in &self.attrs {
+            if v.len() > u16::MAX as usize {
+                continue;
+            }
             body.put_u16(*k);
             body.put_u16(v.len() as u16);
             body.put_slice(v);
@@ -144,6 +153,9 @@ impl StunPacket {
             for _ in 0..pad {
                 body.put_u8(0);
             }
+        }
+        if body.len() + 24 > u16::MAX as usize {
+            return Vec::new();
         }
         let len_with_mi = (body.len() + 24) as u16;
         let mut header_and_body = BytesMut::with_capacity(20 + body.len());
@@ -215,6 +227,61 @@ pub fn decode_xor_addr(val: &[u8], tx_id: &[u8; 12]) -> Option<SocketAddr> {
     }
 }
 
+pub fn is_allowed_turn_peer_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_unspecified()
+                || v4.is_documentation()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)) // CGNAT shared space
+        }
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_allowed_turn_peer_ip(IpAddr::V4(mapped));
+            }
+            let seg0 = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_multicast()
+                || v6.is_unspecified()
+                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg0 & 0xffc0) == 0xfe80) // link-local fe80::/10
+        }
+    }
+}
+
+pub fn issue_turn_nonce(turn_secret: &[u8]) -> String {
+    let bucket = chrono::Utc::now().timestamp() / 300; // 5-minute buckets
+    let mut mac = <HmacSha1 as Mac>::new_from_slice(turn_secret).expect("HMAC key valid");
+    mac.update(format!("turn-nonce:{bucket}").as_bytes());
+    let sig = hex::encode(&mac.finalize().into_bytes()[..8]);
+    format!("{bucket}:{sig}")
+}
+
+pub fn verify_turn_nonce(turn_secret: &[u8], nonce: &str) -> bool {
+    let Some((bucket_str, sig)) = nonce.split_once(':') else {
+        return false;
+    };
+    let Ok(bucket) = bucket_str.parse::<i64>() else {
+        return false;
+    };
+    let now_bucket = chrono::Utc::now().timestamp() / 300;
+    // Allow current and previous 2 buckets (~15 minutes)
+    if bucket > now_bucket + 1 || bucket < now_bucket - 2 {
+        return false;
+    }
+    let mut mac = <HmacSha1 as Mac>::new_from_slice(turn_secret).expect("HMAC key valid");
+    mac.update(format!("turn-nonce:{bucket}").as_bytes());
+    let expected = hex::encode(&mac.finalize().into_bytes()[..8]);
+    if expected.len() != sig.len() {
+        return false;
+    }
+    subtle::ConstantTimeEq::ct_eq(expected.as_bytes(), sig.as_bytes()).into()
+}
+
 pub fn encode_error_code(code: u16, reason: &str) -> Vec<u8> {
     let class = (code / 100) as u8;
     let num = (code % 100) as u8;
@@ -242,13 +309,11 @@ pub fn build_binding_request(tx_id: [u8; 12]) -> Vec<u8> {
 }
 
 pub fn build_binding_response(tx_id: [u8; 12], peer: SocketAddr) -> Vec<u8> {
+    // Omit ATTR_SOFTWARE to keep unauthenticated UDP STUN responses compact (reduces amplification).
     StunPacket {
         msg_type: StunPacket::make_type(METHOD_BINDING, CLASS_SUCCESS),
         tx_id,
-        attrs: vec![
-            (ATTR_XOR_MAPPED_ADDRESS, encode_xor_addr(peer, &tx_id)),
-            (ATTR_SOFTWARE, b"turnbuckle-stun".to_vec()),
-        ],
+        attrs: vec![(ATTR_XOR_MAPPED_ADDRESS, encode_xor_addr(peer, &tx_id))],
         raw_len: 0,
     }
     .encode()
@@ -262,12 +327,29 @@ pub struct TurnAllocation {
     pub relay_addr: SocketAddr,
     pub permissions: HashMap<IpAddr, i64>,
     pub channels: HashMap<u16, SocketAddr>,
+    pub peer_to_channel: HashMap<SocketAddr, u16>,
     pub expires_at: i64,
+    pub cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
 #[derive(Default)]
 pub struct TurnState {
     pub allocations: RwLock<HashMap<SocketAddr, TurnAllocation>>,
+}
+
+impl TurnState {
+    pub async fn reap_expired(&self, now: i64) {
+        let mut map = self.allocations.write().await;
+        map.retain(|_, alloc| {
+            if alloc.expires_at <= now {
+                let _ = alloc.cancel_tx.send(true);
+                false
+            } else {
+                alloc.permissions.retain(|_, exp| *exp > now);
+                true
+            }
+        });
+    }
 }
 
 pub fn verify_turn_packet_auth(
@@ -281,6 +363,21 @@ pub fn verify_turn_packet_auth(
     let Ok(username) = std::str::from_utf8(user_bytes) else {
         return Err((400, "Bad Request"));
     };
+    let Some(realm_bytes) = pkt.get_attr(ATTR_REALM) else {
+        return Err((401, "Missing Realm"));
+    };
+    if realm_bytes != REALM.as_bytes() {
+        return Err((401, "Invalid Realm"));
+    }
+    let Some(nonce_bytes) = pkt.get_attr(ATTR_NONCE) else {
+        return Err((401, "Missing Nonce"));
+    };
+    let Ok(nonce_str) = std::str::from_utf8(nonce_bytes) else {
+        return Err((438, "Stale Nonce"));
+    };
+    if !verify_turn_nonce(turn_secret, nonce_str) {
+        return Err((438, "Stale Nonce"));
+    }
     // Derive the expected ephemeral password using Turnbuckle's HMAC-SHA1 TURN REST scheme
     let Some((exp_str, _)) = username.split_once(':') else {
         return Err((401, "Unauthorized"));

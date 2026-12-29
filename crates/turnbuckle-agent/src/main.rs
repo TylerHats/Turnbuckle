@@ -4,9 +4,12 @@ mod config;
 mod dns;
 mod headless;
 mod ipc;
+mod local_ipc;
 mod ota;
 mod posture;
+mod relay_proxy;
 mod transport;
+mod win_service;
 mod wireguard;
 
 use clap::{Parser, Subcommand};
@@ -14,16 +17,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, watch, RwLock};
+use tokio::time::{timeout, Duration};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 use turnbuckle_proto::{AgentIpcRequest, AgentStatusSnapshot, DeviceState};
 use uuid::Uuid;
 
-use config::{default_state_dir, find_bootstrap_config, load_or_init_state, save_state, IpcConnectionFile};
+use config::{default_state_dir, find_bootstrap_config, load_or_init_state, IpcConnectionFile};
 use dns::{collect_local_interfaces, evaluate_dns_and_network_rules};
 use headless::is_headless_environment;
 use ipc::{start_ipc_server, IpcEnvelope, IpcResponse};
+use local_ipc::{spawn_local_ipc_manager, ExternalIpcHub};
 use ota::perform_ota_update;
 use posture::collect_posture_report;
 use transport::{
@@ -80,17 +85,16 @@ enum Commands {
 async fn send_ipc(state_dir: &PathBuf, req: AgentIpcRequest) -> anyhow::Result<IpcResponse> {
     let info_raw = std::fs::read_to_string(state_dir.join("ipc.json"))?;
     let info: IpcConnectionFile = serde_json::from_str(&info_raw)?;
-    let mut stream = TcpStream::connect(("127.0.0.1", info.port)).await?;
+    let mut stream = timeout(Duration::from_secs(5), TcpStream::connect(("127.0.0.1", info.port))).await??;
     let mut payload = serde_json::to_string(&IpcEnvelope {
         token: info.token,
         request: req,
     })?;
     payload.push('\n');
-    stream.write_all(payload.as_bytes()).await?;
+    timeout(Duration::from_secs(5), stream.write_all(payload.as_bytes())).await??;
     let mut reader = BufReader::new(stream).lines();
-    let line = reader
-        .next_line()
-        .await?
+    let line = timeout(Duration::from_secs(5), reader.next_line())
+        .await??
         .ok_or_else(|| anyhow::anyhow!("Empty IPC response"))?;
     Ok(serde_json::from_str(&line)?)
 }
@@ -108,7 +112,7 @@ async fn main() -> anyhow::Result<()> {
     let state_dir = cli.state_dir.unwrap_or_else(default_state_dir);
     let headless = is_headless_environment(cli.headless);
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(Duration::from_secs(20))
         .build()?;
 
     let cmd = cli.cmd.unwrap_or(Commands::Service);
@@ -152,19 +156,61 @@ async fn main() -> anyhow::Result<()> {
                 transport_mode: None,
                 wg_handshake_age_secs: None,
                 rtt_ms: None,
+                is_metered: None,
+                routes: vec![],
                 is_admin: false,
                 agent_version: env!("CARGO_PKG_VERSION").to_string(),
             };
+            let initial_ipc = cfg.local_ipc.clone();
             let cfg_arc = Arc::new(RwLock::new(cfg));
             let snap_arc = Arc::new(RwLock::new(snap));
             let (ipc_tx, ipc_rx) = mpsc::channel(32);
             start_ipc_server(state_dir.clone(), snap_arc.clone(), ipc_tx).await?;
+
+            // Opt-in Local IPC v1 server (SyncCrest-compatible); disabled by default -> endpoint absent.
+            let ext_ipc_hub = ExternalIpcHub::new();
+            let (local_ipc_tx, local_ipc_rx) = watch::channel(initial_ipc);
+            let _local_ipc_task = spawn_local_ipc_manager(ext_ipc_hub.clone(), local_ipc_rx);
+
             info!(
                 "Turnbuckle agent daemon starting (headless={}, state_dir={})",
                 headless,
                 state_dir.display()
             );
-            run_daemon_loop(client, state_dir, cfg_arc, snap_arc, ipc_rx, headless).await?;
+            #[cfg(windows)]
+            {
+                let client_svc = client.clone();
+                let dir_svc = state_dir.clone();
+                let cfg_svc = cfg_arc.clone();
+                let snap_svc = snap_arc.clone();
+                let hub_svc = ext_ipc_hub.clone();
+                let tx_svc = local_ipc_tx.clone();
+                let rx_holder = Arc::new(std::sync::Mutex::new(Some(ipc_rx)));
+                let rx_svc = rx_holder.clone();
+                let handled = win_service::imp::try_run_as_service(move |mut stop_rx| {
+                    let taken = rx_svc.lock().ok().and_then(|mut g| g.take());
+                    if let Some(rx) = taken {
+                        if let Ok(rt) = tokio::runtime::Runtime::new() {
+                            rt.block_on(async {
+                                tokio::select! {
+                                    _ = stop_rx.changed() => {
+                                        hub_svc.emit_disconnected().await;
+                                    }
+                                    _ = run_daemon_loop(client_svc.clone(), dir_svc.clone(), cfg_svc.clone(), snap_svc.clone(), rx, hub_svc.clone(), tx_svc.clone(), headless) => {}
+                                }
+                            });
+                        }
+                    }
+                })?;
+                if handled {
+                    return Ok(());
+                }
+                if let Some(rx) = rx_holder.lock().ok().and_then(|mut g| g.take()) {
+                    run_daemon_loop(client, state_dir, cfg_arc, snap_arc, rx, ext_ipc_hub, local_ipc_tx, headless).await?;
+                }
+            }
+            #[cfg(not(windows))]
+            run_daemon_loop(client, state_dir, cfg_arc, snap_arc, ipc_rx, ext_ipc_hub, local_ipc_tx, headless).await?;
         }
         Commands::Enroll {
             server,
@@ -197,7 +243,11 @@ async fn main() -> anyhow::Result<()> {
                 .device_id
                 .as_deref()
                 .ok_or_else(|| anyhow::anyhow!("Device not enrolled yet. Run `turnbuckle-agent enroll` first."))?;
-            let da = start_device_auth(&client, &cfg.server_url, dev_id).await?;
+            let dev_secret = cfg
+                .device_secret
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("Device secret missing. Re-enroll device."))?;
+            let da = start_device_auth(&client, &cfg.server_url, dev_id, dev_secret).await?;
             println!("To authenticate this endpoint, open:\n  {}\nUser code: {}", da.verification_url, da.user_code);
             if !headless {
                 open_system_browser(&da.verification_url);
@@ -249,16 +299,21 @@ async fn main() -> anyhow::Result<()> {
                 "headless": headless,
                 "server_url": cfg.server_url,
                 "network_config": cfg.network_config,
+                "local_ipc_enabled": cfg.local_ipc.enabled,
                 "stun_mapped_addr": stun,
                 "local_interfaces": ifaces,
                 "posture": posture
             }))?);
         }
         Commands::Update { url, sha256 } => {
-            perform_ota_update(&client, &url, &sha256).await?;
+            let cfg = load_or_init_state(&state_dir).ok();
+            let auth = cfg
+                .as_ref()
+                .and_then(|c| Some((c.device_id.as_deref()?, c.device_secret.as_deref()?)));
+            let srv = cfg.as_ref().map(|c| c.server_url.as_str());
+            perform_ota_update(&client, &url, &sha256, auth, srv).await?;
         }
     }
-    let _ = save_state;
     Ok(())
 }
 

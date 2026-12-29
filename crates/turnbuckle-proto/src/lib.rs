@@ -159,6 +159,10 @@ impl Permission {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Optional enterprise modules toggleable independently per tenant.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -173,6 +177,9 @@ pub struct TenantModuleFlags {
     pub standard_wg_config_export: bool,
     pub audit_logs_siem_alerts: bool,
     pub self_service_password_reset: bool,
+    /// When global Local IPC v1 is enabled by System Admin, tenants may opt out here.
+    #[serde(default = "default_true")]
+    pub local_ipc_allowed: bool,
 }
 
 impl Default for TenantModuleFlags {
@@ -188,6 +195,7 @@ impl Default for TenantModuleFlags {
             standard_wg_config_export: true,
             audit_logs_siem_alerts: true,
             self_service_password_reset: true,
+            local_ipc_allowed: true,
         }
     }
 }
@@ -477,6 +485,36 @@ impl Default for RelayNetworkConfig {
     }
 }
 
+/// Opt-in, read-only Local IPC v1 configuration (SyncCrest-compatible).
+/// Disabled by default: when `enabled` is false, the endpoint pipe/socket MUST NOT be created.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LocalIpcConfig {
+    pub enabled: bool,
+    pub pipe_name: String,
+    pub socket_path: String,
+    pub allowed_groups: Vec<String>,
+    pub unix_group: String,
+    pub allow_check_target: bool,
+    pub max_clients: u32,
+    pub revision: u64,
+}
+
+impl Default for LocalIpcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            pipe_name: r"\\.\pipe\TurnBuckle\v1\ipc".to_string(),
+            socket_path: "/run/turnbuckle/v1/ipc.sock".to_string(),
+            allowed_groups: vec!["Authenticated Users".to_string()],
+            unix_group: "turnbuckle".to_string(),
+            allow_check_target: true,
+            max_clients: 32,
+            revision: 1,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceState {
@@ -527,11 +565,15 @@ pub struct PeerMapPayload {
     pub device_id: Uuid,
     pub tenant_id: Uuid,
     pub tenant_name: String,
+    #[serde(default)]
+    pub tenant_slug: String,
     pub device_state: DeviceState,
     pub overlay_ip: String,
     pub overlay_cidr: String,
     pub interface_mtu: u16,
     pub peers: Vec<CompiledPeer>,
+    #[serde(default)]
+    pub advertised_routes: Vec<String>,
     pub dns_policy: DnsPolicy,
     pub fqdn_targets: Vec<FqdnTargetRoute>,
     pub selected_exit_node_id: Option<Uuid>,
@@ -551,6 +593,7 @@ pub enum ControlWsMessage {
     PeerMapUpdate { payload: PeerMapPayload },
     BrandingUpdate { branding: BrandingConfig },
     NetworkConfigUpdate { network: RelayNetworkConfig },
+    LocalIpcConfigUpdate { ipc: LocalIpcConfig },
     SessionExpiringSoon { expires_at: DateTime<Utc>, seconds_remaining: u64 },
     ReauthRequired { reason: String, login_url: String },
     OtaUpdateAvailable { version: String, sha256: String, download_url: String, mandatory: bool },
@@ -595,6 +638,27 @@ mod tests {
         });
         let msg: ControlWsMessage = serde_json::from_value(ota_json).unwrap();
         assert!(matches!(msg, ControlWsMessage::OtaUpdateAvailable { mandatory: true, .. }));
+    }
+
+    #[test]
+    fn test_local_ipc_defaults_and_legacy_modules_compat() {
+        let ipc = LocalIpcConfig::default();
+        assert!(!ipc.enabled);
+        assert_eq!(ipc.pipe_name, r"\\.\pipe\TurnBuckle\v1\ipc");
+        assert_eq!(ipc.socket_path, "/run/turnbuckle/v1/ipc.sock");
+        assert_eq!(ipc.allowed_groups, vec!["Authenticated Users".to_string()]);
+        assert!(ipc.allow_check_target);
+        assert_eq!(ipc.max_clients, 32);
+
+        let legacy_modules = r#"{"zero_trust_acls":true}"#;
+        let parsed_mods: TenantModuleFlags = serde_json::from_str(legacy_modules).unwrap();
+        assert!(parsed_mods.zero_trust_acls);
+        assert!(parsed_mods.local_ipc_allowed);
+
+        let ipc_msg = ControlWsMessage::LocalIpcConfigUpdate { ipc: ipc.clone() };
+        let encoded = serde_json::to_string(&ipc_msg).unwrap();
+        let decoded: ControlWsMessage = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(decoded, ControlWsMessage::LocalIpcConfigUpdate { .. }));
     }
 }
 
@@ -660,6 +724,10 @@ pub struct AgentStatusSnapshot {
     pub wg_handshake_age_secs: Option<u64>,
     #[serde(default)]
     pub rtt_ms: Option<u32>,
+    #[serde(default)]
+    pub is_metered: Option<bool>,
+    #[serde(default)]
+    pub routes: Vec<String>,
     #[serde(default)]
     pub is_admin: bool,
     pub agent_version: String,

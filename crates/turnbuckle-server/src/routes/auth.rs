@@ -65,7 +65,11 @@ async fn issue_session_cookie_and_json(
 
     let mut hdrs = HeaderMap::new();
     hdrs.insert(header::SET_COOKIE, cookie.to_string().parse()?);
-    let user = state.db.get_user_by_id(user_id).await?.unwrap();
+    let user = state
+        .db
+        .get_user_by_id(user_id)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("user_not_found"))?;
     let memberships = state.db.list_user_memberships(user_id).await?;
     Ok((
         hdrs,
@@ -166,12 +170,27 @@ pub async fn login_local(
             .vault
             .decrypt("user-totp", secret_enc)
             .unwrap_or_default();
-        let valid_totp = verify_totp_code(&secret_b32, code);
+        let valid_totp = match turnbuckle_crypto::verify_totp_code_with_step(&secret_b32, code) {
+            Some(step) => {
+                let mut last_map = state.totp_last_step.write().await;
+                if last_map.get(&user.id).copied() == Some(step) {
+                    false
+                } else {
+                    last_map.insert(user.id.clone(), step);
+                    true
+                }
+            }
+            None => false,
+        };
         let valid_recovery = if !valid_totp {
-            let code_hash = state.vault.hmac_sha256_hex("totp-recovery", code.as_bytes());
+            let normalized = code.trim().to_uppercase();
+            let code_hash = state.vault.hmac_sha256_hex("totp-recovery", normalized.as_bytes());
             if let Some(rc_json) = &user.recovery_codes_json {
                 let mut list: Vec<String> = serde_json::from_str(rc_json).unwrap_or_default();
-                if let Some(pos) = list.iter().position(|h| h == &code_hash) {
+                if let Some(pos) = list
+                    .iter()
+                    .position(|h| turnbuckle_crypto::constant_time_eq_hex(h, &code_hash))
+                {
                     list.remove(pos);
                     let updated = serde_json::to_string(&list).unwrap_or_default();
                     let _ = state
@@ -229,7 +248,9 @@ pub async fn logout(
         .max_age(time::Duration::seconds(0))
         .build();
     let mut hdrs = HeaderMap::new();
-    let _ = hdrs.insert(header::SET_COOKIE, cookie.to_string().parse().unwrap());
+    if let Ok(val) = cookie.to_string().parse() {
+        let _ = hdrs.insert(header::SET_COOKIE, val);
+    }
     (StatusCode::OK, hdrs, Json(serde_json::json!({ "ok": true })))
 }
 
@@ -290,7 +311,10 @@ pub async fn totp_begin(
         Ok(e) => e,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
     };
-    let rc_json = serde_json::to_string(&setup.recovery_codes_hashes).unwrap();
+    let rc_json = match serde_json::to_string(&setup.recovery_codes_hashes) {
+        Ok(s) => s,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    };
     state.pending_totp.write().await.insert(
         auth.user.id.clone(),
         PendingTotpEnrollment {
@@ -329,6 +353,13 @@ pub async fn totp_confirm(
         Ok(a) => a,
         Err(e) => return e.into_response(),
     };
+    if !state
+        .rate_limiter
+        .check_and_record(&format!("totp:{}", auth.user.id), 10, 300)
+        .await
+    {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": "rate_limited" }))).into_response();
+    }
     let Some(pending) = state.pending_totp.write().await.remove(&auth.user.id) else {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "totp_not_initialized" }))).into_response();
     };
@@ -369,10 +400,24 @@ pub async fn step_up_mfa(
     if !auth.user.totp_enabled {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": "totp_not_enabled" }))).into_response();
     }
+    if !state
+        .rate_limiter
+        .check_and_record(&format!("totp:{}", auth.user.id), 10, 300)
+        .await
+    {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({ "error": "rate_limited" }))).into_response();
+    }
     let secret_enc = auth.user.totp_secret_enc.as_deref().unwrap_or("");
     let secret_b32 = state.vault.decrypt("user-totp", secret_enc).unwrap_or_default();
-    if !verify_totp_code(&secret_b32, &req.code) {
+    let Some(step) = turnbuckle_crypto::verify_totp_code_with_step(&secret_b32, &req.code) else {
         return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "invalid_totp" }))).into_response();
+    };
+    {
+        let mut last_map = state.totp_last_step.write().await;
+        if last_map.get(&auth.user.id).copied() == Some(step) {
+            return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({ "error": "totp_already_used" }))).into_response();
+        }
+        last_map.insert(auth.user.id.clone(), step);
     }
     if let Err(e) = state.db.touch_web_session_mfa_verified(&auth.session_id).await {
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({ "error": e.to_string() }))).into_response();
@@ -473,16 +518,24 @@ pub async fn passkey_register_finish(
     if pending.user_id != auth.user.id || pending.expires_at < Utc::now() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "challenge_invalid"}))).into_response();
     }
-    let webauthn = state.build_webauthn().await.unwrap();
+    let webauthn = match state.build_webauthn().await {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    };
     match webauthn.finish_passkey_registration(&req.credential, &pending.state) {
         Ok(pk) => {
             let cred_id = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, pk.cred_id().as_slice());
-            let pk_json = serde_json::to_string(&pk).unwrap();
-            let rec = state
+            let Ok(pk_json) = serde_json::to_string(&pk) else {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": "passkey_serialize_failed"}))).into_response();
+            };
+            let rec = match state
                 .db
                 .insert_passkey(&auth.user.id, &cred_id, &pk_json, &pending.label)
                 .await
-                .unwrap();
+            {
+                Ok(r) => r,
+                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+            };
             Json(serde_json::json!({ "ok": true, "passkey": rec })).into_response()
         }
         Err(e) => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
@@ -497,11 +550,25 @@ pub struct PasskeyAuthBeginReq {
 
 pub async fn passkey_login_begin(
     State(state): State<AppState>,
+    connect: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
     Json(req): Json<PasskeyAuthBeginReq>,
 ) -> impl IntoResponse {
+    let trusted = state.trusted_proxy_nets().await;
+    let cinfo = extract_client_info(connect.map(|c| c.0), &headers, &trusted);
+    if !state
+        .rate_limiter
+        .check_and_record(&format!("passkey-login:{}", cinfo.ip), 20, 300)
+        .await
+    {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error": "rate_limited"}))).into_response();
+    }
     let Ok(Some(user)) = state.db.get_user_by_email(&req.email).await else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "user_not_found"}))).into_response();
     };
+    if user.disabled {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "account_disabled"}))).into_response();
+    }
     let pks: Vec<Passkey> = state
         .db
         .list_passkeys_for_user(&user.id)
@@ -513,7 +580,10 @@ pub async fn passkey_login_begin(
     if pks.is_empty() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "no_passkeys_registered"}))).into_response();
     }
-    let webauthn = state.build_webauthn().await.unwrap();
+    let webauthn = match state.build_webauthn().await {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    };
     match webauthn.start_passkey_authentication(&pks) {
         Ok((rcr, auth_state)) => {
             let challenge_id = random_token_urlsafe(16);
@@ -546,13 +616,29 @@ pub async fn passkey_login_finish(
 ) -> impl IntoResponse {
     let trusted = state.trusted_proxy_nets().await;
     let cinfo = extract_client_info(connect.map(|c| c.0), &headers, &trusted);
+    if !state
+        .rate_limiter
+        .check_and_record(&format!("passkey-login:{}", cinfo.ip), 20, 300)
+        .await
+    {
+        return (StatusCode::TOO_MANY_REQUESTS, Json(serde_json::json!({"error": "rate_limited"}))).into_response();
+    }
     let Some(pending) = state.pending_webauthn_auth.write().await.remove(&req.challenge_id) else {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "challenge_expired"}))).into_response();
     };
     if pending.expires_at < Utc::now() {
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": "challenge_expired"}))).into_response();
     }
-    let webauthn = state.build_webauthn().await.unwrap();
+    let Ok(Some(user)) = state.db.get_user_by_id(&pending.user_id).await else {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "user_not_found"}))).into_response();
+    };
+    if user.disabled {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "account_disabled"}))).into_response();
+    }
+    let webauthn = match state.build_webauthn().await {
+        Ok(w) => w,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response(),
+    };
     match webauthn.finish_passkey_authentication(&req.credential, &pending.state) {
         Ok(auth_res) => {
             let new_count = auth_res.counter() as i64;
@@ -582,14 +668,12 @@ pub async fn passkey_login_finish(
                                 .into_response();
                         }
                         pk.update_credential(&auth_res);
-                        let _ = state
-                            .db
-                            .update_passkey_json_and_last_used(
-                                &row.id,
-                                &serde_json::to_string(&pk).unwrap(),
-                                new_count,
-                            )
-                            .await;
+                        if let Ok(pk_json) = serde_json::to_string(&pk) {
+                            let _ = state
+                                .db
+                                .update_passkey_json_and_last_used(&row.id, &pk_json, new_count)
+                                .await;
+                        }
                     }
                 }
             }
@@ -695,8 +779,8 @@ pub async fn oidc_callback(
         return (StatusCode::BAD_REQUEST, "OIDC login timed out.").into_response();
     }
     let providers = state.db.list_oidc_providers().await.unwrap_or_default();
-    let Some(prov) = providers.into_iter().find(|p| p.id == pending.provider_id) else {
-        return (StatusCode::BAD_REQUEST, "OIDC provider missing.").into_response();
+    let Some(prov) = providers.into_iter().find(|p| p.id == pending.provider_id && p.enabled) else {
+        return (StatusCode::BAD_REQUEST, "OIDC provider missing or disabled.").into_response();
     };
     let secret = state
         .vault
@@ -800,6 +884,9 @@ pub async fn oidc_callback(
 
     let user = match state.db.get_user_by_email(&email).await.unwrap_or(None) {
         Some(mut u) => {
+            if u.disabled {
+                return (StatusCode::FORBIDDEN, "Account disabled.").into_response();
+            }
             if !admin_grp.is_empty() && u.is_global_admin != is_admin_by_group {
                 let _ = state
                     .db
@@ -810,7 +897,7 @@ pub async fn oidc_callback(
             u
         }
         None => {
-            state
+            match state
                 .db
                 .create_user(
                     &email,
@@ -821,7 +908,10 @@ pub async fn oidc_callback(
                     is_admin_by_group,
                 )
                 .await
-                .unwrap()
+            {
+                Ok(u) => u,
+                Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+            }
         }
     };
 
@@ -914,12 +1004,14 @@ pub async fn oidc_callback(
     let cinfo = extract_client_info(connect.map(|c| c.0), &headers, &trusted);
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or("");
     let secure = cinfo.proto == "https";
-    let (hdrs, _) = issue_session_cookie_and_json(&state, &user.id, true, &cinfo.ip.to_string(), ua, secure)
-        .await
-        .unwrap();
+    let (hdrs, _) = match issue_session_cookie_and_json(&state, &user.id, true, &cinfo.ip.to_string(), ua, secure).await {
+        Ok(v) => v,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
 
     let target = if let Some(ucode) = pending.device_auth_user_code {
-        format!("/device-auth?code={ucode}")
+        let encoded: String = url::form_urlencoded::byte_serialize(ucode.as_bytes()).collect();
+        format!("/device-auth?code={encoded}")
     } else {
         "/".to_string()
     };
@@ -1048,6 +1140,18 @@ pub async fn device_auth_start(
     let Ok(Some(dev)) = state.db.get_device(&req.device_id).await else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "device_not_found"}))).into_response();
     };
+    // Require matching device authentication headers to prevent unauthenticated device-auth spam
+    let hdr_id = headers.get("x-device-id").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let hdr_sec = headers.get("x-device-secret").and_then(|v| v.to_str().ok()).unwrap_or("");
+    if hdr_id != dev.id
+        || hdr_sec.is_empty()
+        || !turnbuckle_crypto::constant_time_eq_hex(
+            &dev.device_secret_hash,
+            &sha256_hex(hdr_sec.as_bytes()),
+        )
+    {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"error": "invalid_device_credentials"}))).into_response();
+    }
     let user_code = format!(
         "{}-{}",
         &Uuid::new_v4().to_string()[..4].to_uppercase(),
@@ -1121,6 +1225,9 @@ pub async fn device_auth_lookup(
     let Ok(Some(dev)) = state.db.get_device(&dar.device_id).await else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "device_not_found"}))).into_response();
     };
+    if !auth.user.is_global_admin && !auth.accessible_tenant_ids().contains(&dev.tenant_id) {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "no_tenant_access"}))).into_response();
+    }
     Json(serde_json::json!({
         "device_name": dev.name,
         "os": dev.os,
@@ -1161,13 +1268,26 @@ pub async fn device_auth_approve(
     let Ok(Some(mut dev)) = state.db.get_device(&dar.device_id).await else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "device_not_found"}))).into_response();
     };
-
-    let target_tenant_id = req
-        .tenant_id
-        .or(dar.tenant_id)
-        .unwrap_or_else(|| dev.tenant_id.clone());
+    if dev.state == DeviceState::Revoked {
+        return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "device_revoked"}))).into_response();
+    }
+    // Never allow overriding a device's tenant with an arbitrary req.tenant_id
+    if let Some(ref requested_tid) = req.tenant_id {
+        if requested_tid != &dev.tenant_id {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "tenant_mismatch"}))).into_response();
+        }
+    }
+    let target_tenant_id = dev.tenant_id.clone();
     if !auth.user.is_global_admin && !auth.accessible_tenant_ids().contains(&target_tenant_id) {
         return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "no_tenant_access"}))).into_response();
+    }
+    // Prevent taking over a device already bound to another user unless caller has TenantDevicesManage
+    if let Some(ref existing_owner) = dev.owner_user_id {
+        if existing_owner != &auth.user.id
+            && !auth.has_tenant_perm(&target_tenant_id, turnbuckle_proto::Permission::TenantDevicesManage)
+        {
+            return (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "device_owned_by_other_user"}))).into_response();
+        }
     }
     let Ok(Some(tenant)) = state.db.get_tenant(&target_tenant_id).await else {
         return (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "tenant_not_found"}))).into_response();
@@ -1187,6 +1307,29 @@ pub async fn device_auth_approve(
             Json(serde_json::json!({ "error": "oidc_required_for_tenant" })),
         )
             .into_response();
+    }
+
+    // Atomically claim the device auth request BEFORE mutating device/session state (prevents TOCTOU races)
+    match state
+        .db
+        .approve_device_auth(&dar.id, &auth.user.id, &tenant.id, &auth.user.auth_source, auth.mfa_verified)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"error": "code_expired_or_used"})),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response();
+        }
     }
 
     // Bind floating device or re-activate paused device
@@ -1233,10 +1376,6 @@ pub async fn device_auth_approve(
         revoked_at: None,
     };
     let _ = state.db.upsert_vpn_session(&vpn_sess).await;
-    let _ = state
-        .db
-        .approve_device_auth(&dar.id, &auth.user.id, &tenant.id, &auth.user.auth_source, auth.mfa_verified)
-        .await;
 
     // Immediately compile and push personalized branding + updated PeerMap over live WSS
     let brand = crate::routes::agent::build_personalized_branding_for_device(&state, &dev).await;
