@@ -47,7 +47,7 @@ zeroize = "1.8"
 subtle = "2.6"
 
 # Web & HTTP
-axum = { version = "0.7", features = ["ws", "multipart", "macros"] }
+axum = { version = "0.8", features = ["ws", "multipart", "macros"] }
 axum-extra = { version = "0.9", features = ["cookie"] }
 tower = "0.5"
 tower-http = { version = "0.7", features = ["fs", "cors", "trace", "set-header", "compression-gzip", "limit"] }
