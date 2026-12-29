@@ -1,3 +1,5 @@
+; SPDX-License-Identifier: AGPL-3.0-or-later
+; Copyright (C) 2026 Tyler Hatfield
 #ifndef AppVersion
   #define AppVersion GetEnv("APP_VERSION")
 #endif
